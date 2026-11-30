@@ -1,116 +1,224 @@
-import json
+
+import logging
 import re
-import requests
+from collections import Counter
+
+from app.utils.momentum import (
+    TREND_ORDER,
+    analyze_momentum,
+    calculate_momentum_score,
+    classify_stock_trend,
+    is_valid_number,
+)
 
 
-OLLAMA_URL = "http://localhost:11434/api/generate"
-MODEL_NAME = "qwen2.5:3b"
+logger = logging.getLogger(__name__)
+
+TICKER_PATTERN = re.compile(r"[0-9]{6}")
+
+TITLE_MAP = {
+    "강세": "강세 흐름",
+    "긍정 관찰": "긍정 관찰",
+    "중립": "중립 흐름",
+    "주의 관찰": "주의 관찰",
+    "약세": "약세 흐름",
+}
+
+NO_DATA_NOTICE = (
+    "[Sector Agent 데이터 부족] "
+    "분석할 시장 데이터가 없습니다."
+)
+
+ERROR_NOTICE = (
+    "[Sector Agent 분석 실패] "
+    "유효한 시장 데이터를 분석하지 못했습니다."
+)
+
+PARTIAL_NOTICE = (
+    "[Sector Agent 부분 분석] "
+    "일부 종목 데이터의 검증에 실패했습니다."
+)
 
 
-TREND_ORDER = ["강세", "긍정 관찰", "중립", "주의 관찰", "약세"]
-
-
-def calculate_momentum_score(stock: dict) -> float:
-    score = (
-        stock["month_return"] * 0.5
-        + stock["three_month_return"] * 0.3
-        + stock["year_return"] * 0.2
+def is_valid_ticker(value) -> bool:
+    return (
+        isinstance(value, str)
+        and TICKER_PATTERN.fullmatch(value) is not None
     )
-    return round(score, 2)
 
 
-def classify_stock_trend(stock: dict) -> str:
-    score = calculate_momentum_score(stock)
-    month_return = stock["month_return"]
-    three_month_return = stock["three_month_return"]
+def validate_stock(stock: dict) -> dict:
+    if not isinstance(stock, dict):
+        raise ValueError(
+            "종목 데이터는 dict 형식이어야 합니다."
+        )
 
-    if score >= 30 and month_return >= 0:
-        return "강세"
+    ticker = stock.get("ticker")
+    name = stock.get("name")
+    current_price = stock.get("current_price")
 
-    if score >= 10:
-        return "긍정 관찰"
+    if not is_valid_ticker(ticker):
+        raise ValueError(
+            "티커는 6자리 숫자 문자열이어야 합니다."
+        )
 
-    if score <= -20:
-        return "약세"
+    if (
+        not isinstance(name, str)
+        or not name.strip()
+        or any(char in name for char in "\r\n")
+    ):
+        raise ValueError(
+            "유효한 종목명이 필요합니다."
+        )
 
-    if month_return <= -10 or three_month_return <= -10:
-        return "주의 관찰"
+    if (
+        not is_valid_number(current_price)
+        or current_price <= 0
+    ):
+        raise ValueError(
+            "현재 주가는 0보다 큰 유한 숫자여야 합니다."
+        )
 
-    return "중립"
+    momentum = analyze_momentum(stock)
+
+    return {
+        "ticker": ticker,
+        "name": name.strip(),
+        "current_price": current_price,
+        **momentum,
+    }
 
 
-def build_sector_json(market_data: list[dict]) -> dict:
-    grouped = {trend: [] for trend in TREND_ORDER}
+def get_duplicate_tickers(
+    market_data: list[dict],
+) -> set[str]:
+    counts = Counter(
+        stock["ticker"]
+        for stock in market_data
+        if isinstance(stock, dict)
+        and is_valid_ticker(stock.get("ticker"))
+    )
 
-    for stock in market_data:
-        trend = classify_stock_trend(stock)
+    return {
+        ticker
+        for ticker, count in counts.items()
+        if count > 1
+    }
 
-        grouped[trend].append({
-            "name": stock["name"],
-            "ticker": stock["ticker"],
-            "current_price": stock["current_price"],
-            "month_return": stock["month_return"],
-            "three_month_return": stock["three_month_return"],
-            "year_return": stock["year_return"],
-            "momentum_score": calculate_momentum_score(stock),
-        })
+
+def build_sector_json(
+    market_data: list[dict],
+) -> dict:
+    if not isinstance(market_data, list):
+        raise TypeError(
+            "시장 데이터는 list 형식이어야 합니다."
+        )
+
+    grouped = {
+        trend: []
+        for trend in TREND_ORDER
+    }
+
+    rejected = []
+    duplicate_tickers = get_duplicate_tickers(
+        market_data
+    )
+
+    for index, stock in enumerate(market_data):
+        ticker = (
+            stock.get("ticker")
+            if isinstance(stock, dict)
+            else None
+        )
+
+        safe_ticker = (
+            ticker
+            if is_valid_ticker(ticker)
+            else ""
+        )
+
+        try:
+            if safe_ticker in duplicate_tickers:
+                raise ValueError(
+                    "중복 티커 데이터입니다."
+                )
+
+            validated = validate_stock(stock)
+
+            trend = validated.pop("trend")
+
+            grouped[trend].append(validated)
+
+        except (ValueError, TypeError) as error:
+            rejected.append({
+                "index": index,
+                "ticker": safe_ticker,
+                "reason": str(error),
+            })
+
+    distribution = {
+        trend: len(grouped[trend])
+        for trend in TREND_ORDER
+    }
+
+    valid_count = sum(distribution.values())
 
     return {
         "groups": grouped,
-        "distribution": {
-            trend: len(grouped[trend])
-            for trend in TREND_ORDER
-        }
+        "distribution": distribution,
+        "validation": {
+            "input_count": len(market_data),
+            "valid_count": valid_count,
+            "rejected_count": len(rejected),
+            "rejected": rejected,
+        },
     }
 
 
-def call_ollama(prompt: str) -> str:
-    response = requests.post(
-        OLLAMA_URL,
-        json={
-            "model": MODEL_NAME,
-            "prompt": prompt,
-            "stream": False,
-            "options": {
-                "temperature": 0.1
-            }
-        },
-        timeout=120,
-    )
-
-    response.raise_for_status()
-    return response.json()["response"].strip()
-
-
-def clean_llm_text(text: str) -> str:
-    text = re.sub(r"```.*?```", "", text, flags=re.S)
-    text = text.replace("```", "")
-    return text.strip()
-
-
-def format_sector_report(sector_data: dict, llm_comment: str | None = None) -> str:
+def format_sector_report(
+    sector_data: dict,
+) -> str:
     groups = sector_data["groups"]
     distribution = sector_data["distribution"]
+    validation = sector_data["validation"]
 
-    lines = []
-    lines.append("[Sector Agent 시장 데이터 분석]")
-    lines.append("")
+    input_count = validation["input_count"]
+    valid_count = validation["valid_count"]
+    rejected_count = validation["rejected_count"]
 
-    title_map = {
-        "강세": "강세 흐름",
-        "긍정 관찰": "긍정 관찰",
-        "중립": "중립 흐름",
-        "주의 관찰": "주의 관찰",
-        "약세": "약세 흐름",
-    }
+    if input_count == 0:
+        return NO_DATA_NOTICE
+
+    if valid_count == 0:
+        return (
+            f"{ERROR_NOTICE}\n"
+            f"입력 {input_count}개 / "
+            f"검증 실패 {rejected_count}개"
+        )
+
+    lines = [
+        "[Sector Agent 시장 데이터 분석]",
+        "",
+    ]
+
+    if rejected_count:
+        lines.extend([
+            PARTIAL_NOTICE,
+            f"입력 {input_count}개 / "
+            f"분석 성공 {valid_count}개 / "
+            f"검증 실패 {rejected_count}개",
+            "",
+        ])
 
     for trend in TREND_ORDER:
-        lines.append(title_map[trend])
+        lines.append(TITLE_MAP[trend])
 
         stocks = groups[trend]
 
         if not stocks:
-            lines.append("- 확인된 종목은 없습니다.")
+            lines.append(
+                "- 확인된 종목은 없습니다."
+            )
         else:
             for stock in stocks:
                 lines.append(
@@ -124,6 +232,7 @@ def format_sector_report(sector_data: dict, llm_comment: str | None = None) -> s
         lines.append("")
 
     lines.append("종합")
+
     lines.append(
         f"시장 데이터에서는 강세 {distribution['강세']}개, "
         f"긍정 관찰 {distribution['긍정 관찰']}개, "
@@ -132,51 +241,103 @@ def format_sector_report(sector_data: dict, llm_comment: str | None = None) -> s
         f"약세 {distribution['약세']}개 종목이 확인되었습니다."
     )
 
-    if llm_comment:
-        lines.append("")
-        lines.append("Sector Agent 코멘트")
-        lines.append(clean_llm_text(llm_comment))
-
     return "\n".join(lines).strip()
 
 
-def analyze_sector(market_data: list[dict]) -> str:
-    sector_data = build_sector_json(market_data)
-
-    prompt = f"""
-당신은 FinSight의 Sector Agent입니다.
-
-아래 JSON은 코드가 계산한 종목 분류 결과입니다.
-당신은 분류를 변경하지 말고, 결과를 2~3문장으로 요약만 하세요.
-
-절대 규칙:
-- JSON에 없는 종목을 추가하지 마세요.
-- 분류를 바꾸지 마세요.
-- 숫자를 새로 만들지 마세요.
-- 투자 추천, 매수, 매도 표현을 쓰지 마세요.
-- 전망이나 원인 추측을 하지 마세요.
-- 반드시 한국어로 작성하세요.
-- 종목명은 JSON에 있는 이름만 사용하세요.
-
-분류 결과 JSON:
-{json.dumps(sector_data, ensure_ascii=False, indent=2)}
-""".strip()
-
+def analyze_sector_with_status(
+    market_data: list[dict],
+) -> dict:
     try:
-        llm_comment = call_ollama(prompt)
-    except Exception:
-        llm_comment = None
+        sector_data = build_sector_json(
+            market_data
+        )
 
-    return format_sector_report(sector_data, llm_comment)
+        analysis = format_sector_report(
+            sector_data
+        )
+
+        validation = sector_data["validation"]
+
+        input_count = validation["input_count"]
+        valid_count = validation["valid_count"]
+        rejected_count = validation["rejected_count"]
+
+        if input_count == 0:
+            status = "no_data"
+            error = "분석할 시장 데이터가 없습니다."
+
+        elif valid_count == 0:
+            status = "error"
+            error = (
+                f"입력 종목 {input_count}개가 "
+                "모두 데이터 검증에 실패했습니다."
+            )
+
+        elif rejected_count > 0:
+            status = "partial"
+            error = (
+                f"종목 {rejected_count}개가 "
+                "데이터 검증에 실패했습니다."
+            )
+
+        else:
+            status = "success"
+            error = ""
+
+        if rejected_count:
+            logger.warning(
+                "Sector validation: input=%d valid=%d rejected=%d",
+                input_count,
+                valid_count,
+                rejected_count,
+            )
+
+        return {
+            "analysis": analysis,
+            "sector_data": sector_data,
+            "status": status,
+            "error": error,
+        }
+
+    except Exception as error:
+        logger.exception(
+            "Sector Agent 분석 실패"
+        )
+
+        return {
+            "analysis": ERROR_NOTICE,
+            "sector_data": None,
+            "status": "error",
+            "error": (
+                f"{type(error).__name__}: {error}"
+            ),
+        }
+
+
+def analyze_sector(
+    market_data: list[dict],
+) -> str:
+    return analyze_sector_with_status(
+        market_data
+    )["analysis"]
 
 
 if __name__ == "__main__":
-    from app.collectors.market_collector import get_watchlist_summaries
+    from app.collectors.market_collector import (
+        get_watchlist_summaries,
+    )
 
     market_data = get_watchlist_summaries()
+
+    result = analyze_sector_with_status(
+        market_data
+    )
 
     print("=" * 60)
     print("Sector Agent 결과")
     print("=" * 60)
 
-    print(analyze_sector(market_data))
+    print(f"Status: {result['status']}")
+    print(f"Error: {result['error'] or 'None'}")
+    print()
+    print(result["analysis"])

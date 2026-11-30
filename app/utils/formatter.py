@@ -1,3 +1,4 @@
+
 import re
 
 
@@ -28,6 +29,38 @@ MACRO_NO_DATA_NOTICE = (
 
 MACRO_FLOW_PATTERN = re.compile(
     r"^(?:[1-3]\ufe0f?\u20e3\s+)?시장 흐름:\s*(.+)$"
+)
+
+SECTOR_NO_DATA_NOTICE = (
+    "[Sector Agent 데이터 부족] "
+    "분석할 시장 데이터가 없습니다."
+)
+
+SECTOR_ERROR_NOTICE = (
+    "[Sector Agent 분석 실패] "
+    "유효한 시장 데이터를 분석하지 못했습니다."
+)
+
+SECTOR_PARTIAL_NOTICE = (
+    "[Sector Agent 부분 분석] "
+    "일부 종목 데이터의 검증에 실패했습니다."
+)
+
+SECTOR_STATUS_NOTICES = {
+    SECTOR_NO_DATA_NOTICE,
+    SECTOR_ERROR_NOTICE,
+    SECTOR_PARTIAL_NOTICE,
+}
+
+SECTOR_PARTIAL_COUNT_PATTERN = re.compile(
+    r"입력 [0-9]+개 / "
+    r"분석 성공 [0-9]+개 / "
+    r"검증 실패 [0-9]+개"
+)
+
+SECTOR_ERROR_COUNT_PATTERN = re.compile(
+    r"입력 [0-9]+개 / "
+    r"검증 실패 [0-9]+개"
 )
 
 
@@ -88,7 +121,66 @@ def format_macro_compact(macro_analysis: str) -> str:
     )
 
 
+def _extract_sector_status(
+    sector_analysis: str,
+) -> tuple[str, str]:
+    lines = [
+        _clean_line(raw)
+        for raw in sector_analysis.splitlines()
+        if raw.strip()
+    ]
+
+    for index, line in enumerate(lines):
+        if line in SECTOR_HEADINGS:
+            break
+
+        if line not in SECTOR_STATUS_NOTICES:
+            continue
+
+        notice = line
+        count_line = ""
+
+        if index + 1 < len(lines):
+            candidate = lines[index + 1]
+
+            if (
+                notice == SECTOR_PARTIAL_NOTICE
+                and SECTOR_PARTIAL_COUNT_PATTERN.fullmatch(
+                    candidate
+                )
+            ):
+                count_line = candidate
+
+            elif (
+                notice == SECTOR_ERROR_NOTICE
+                and SECTOR_ERROR_COUNT_PATTERN.fullmatch(
+                    candidate
+                )
+            ):
+                count_line = candidate
+
+        return notice, count_line
+
+    return "", ""
+
+
 def format_sector_compact(sector_analysis: str) -> str:
+    notice, count_line = _extract_sector_status(
+        sector_analysis
+    )
+
+    status_lines = [
+        line
+        for line in (notice, count_line)
+        if line
+    ]
+
+    if notice in (
+        SECTOR_NO_DATA_NOTICE,
+        SECTOR_ERROR_NOTICE,
+    ):
+        return "\n".join(status_lines)
+
     sections = {
         heading: []
         for heading in SECTOR_HEADINGS
@@ -101,6 +193,13 @@ def format_sector_compact(sector_analysis: str) -> str:
 
         if line in sections:
             current = line
+            continue
+
+        if line in (
+            "종합",
+            "Sector Agent 코멘트",
+        ):
+            current = None
             continue
 
         if not line:
@@ -122,9 +221,15 @@ def format_sector_compact(sector_analysis: str) -> str:
     ]
 
     if not active:
+        if status_lines:
+            return "\n".join(status_lines)
+
         return "분석 가능한 종목이 없습니다."
 
-    output = []
+    output = status_lines.copy()
+
+    if output:
+        output.append("")
 
     for heading, items in active:
         output.append(f"■ {heading} ({len(items)}개)")

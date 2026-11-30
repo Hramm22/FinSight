@@ -1,6 +1,12 @@
-from datetime import date, datetime, timedelta, timezone
+
+from datetime import date, datetime, timedelta
 
 from pykrx import stock
+
+from app.utils.momentum import (
+    is_valid_number,
+    validate_return,
+)
 
 
 BASE_WATCHLIST = {
@@ -26,7 +32,9 @@ STOCK_NAME_TO_TICKER = {
 }
 
 
-def parse_as_of_date(as_of_date: str | date | None) -> date:
+def parse_as_of_date(
+    as_of_date: str | date | None,
+) -> date:
     if as_of_date is None:
         return date.today()
 
@@ -37,13 +45,16 @@ def parse_as_of_date(as_of_date: str | date | None) -> date:
 
     if isinstance(as_of_date, date):
         parsed = as_of_date
+
     elif isinstance(as_of_date, str):
         try:
             parsed = date.fromisoformat(as_of_date)
+
         except ValueError as error:
             raise ValueError(
                 "as_of_date 형식은 YYYY-MM-DD여야 합니다."
             ) from error
+
     else:
         raise TypeError(
             "as_of_date는 YYYY-MM-DD 문자열 또는 date 객체여야 합니다."
@@ -68,7 +79,8 @@ def extract_tickers_from_news(
         for stock_name, ticker in STOCK_NAME_TO_TICKER.items():
             if stock_name in title:
                 extracted[ticker] = (
-                    stock.get_market_ticker_name(ticker) or stock_name
+                    stock.get_market_ticker_name(ticker)
+                    or stock_name
                 )
 
     return extracted
@@ -80,7 +92,9 @@ def build_dynamic_watchlist(
     max_count: int = 10,
 ) -> dict[str, str]:
     if max_count < 1:
-        raise ValueError("max_count는 1 이상이어야 합니다.")
+        raise ValueError(
+            "max_count는 1 이상이어야 합니다."
+        )
 
     watchlist = BASE_WATCHLIST.copy()
 
@@ -111,14 +125,21 @@ def _get_close_on_or_before(
         )
 
     row_date = eligible.index[-1].date()
-    close = float(eligible["종가"].iloc[-1])
+    raw_close = eligible["종가"].iloc[-1]
 
-    if close <= 0:
+    if hasattr(raw_close, "item"):
+        raw_close = raw_close.item()
+
+    if (
+        not is_valid_number(raw_close)
+        or raw_close <= 0
+    ):
         raise ValueError(
-            f"{row_date} 종가가 올바르지 않습니다: {close}"
+            f"{row_date} 종가가 올바르지 않습니다: "
+            f"{raw_close!r}"
         )
 
-    return row_date, close
+    return row_date, float(raw_close)
 
 
 def get_stock_summary(
@@ -126,7 +147,10 @@ def get_stock_summary(
     as_of_date: str | date | None = None,
 ) -> dict:
     requested_date = parse_as_of_date(as_of_date)
-    start_date = requested_date - timedelta(days=380)
+
+    start_date = (
+        requested_date - timedelta(days=380)
+    )
 
     frame = stock.get_market_ohlcv_by_date(
         start_date.strftime("%Y%m%d"),
@@ -141,13 +165,20 @@ def get_stock_summary(
 
     frame = frame.sort_index()
 
-    actual_date, current_price = _get_close_on_or_before(
-        frame,
-        requested_date,
+    actual_date, current_price = (
+        _get_close_on_or_before(
+            frame,
+            requested_date,
+        )
     )
 
-    def calculate_return(days: int) -> tuple[float, str]:
-        target_date = actual_date - timedelta(days=days)
+    def calculate_return(
+        days: int,
+        field_name: str,
+    ) -> tuple[float, str]:
+        target_date = (
+            actual_date - timedelta(days=days)
+        )
 
         historical_date, historical_price = (
             _get_close_on_or_before(
@@ -160,18 +191,47 @@ def get_stock_summary(
             current_price / historical_price - 1
         ) * 100
 
-        return round(percent, 2), historical_date.isoformat()
+        validated_percent = validate_return(
+            percent,
+            field_name,
+        )
 
-    month_return, month_base_date = calculate_return(30)
-    three_month_return, three_month_base_date = (
-        calculate_return(90)
+        return (
+            round(validated_percent, 2),
+            historical_date.isoformat(),
+        )
+
+    month_return, month_base_date = calculate_return(
+        30,
+        "month_return",
     )
-    year_return, year_base_date = calculate_return(365)
+
+    three_month_return, three_month_base_date = (
+        calculate_return(
+            90,
+            "three_month_return",
+        )
+    )
+
+    year_return, year_base_date = calculate_return(
+        365,
+        "year_return",
+    )
+
+    integer_price = int(current_price)
+
+    if integer_price <= 0:
+        raise ValueError(
+            f"{ticker}: 정수 변환 후 현재 주가가 올바르지 않습니다."
+        )
 
     return {
         "ticker": ticker,
-        "name": stock.get_market_ticker_name(ticker) or ticker,
-        "current_price": int(current_price),
+        "name": (
+            stock.get_market_ticker_name(ticker)
+            or ticker
+        ),
+        "current_price": integer_price,
         "month_return": month_return,
         "three_month_return": three_month_return,
         "year_return": year_return,

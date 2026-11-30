@@ -1,13 +1,17 @@
 import json
-import math
 import os
 import re
-from typing import Any
 
 from dotenv import load_dotenv
 from google.genai import types
 
 from app.utils.gemini_client import GeminiPolicy, generate_content
+from app.utils.momentum import (
+    RETURN_FIELDS,
+    TREND_ORDER,
+    analyze_momentum,
+    is_valid_number,
+)
 
 load_dotenv()
 
@@ -23,7 +27,6 @@ DECISION_POLICY = GeminiPolicy(
 )
 
 ACTIONS = {"HOLD", "RESEARCH", "PROPOSE_TRADE", "NO_ACTION"}
-TREND_ORDER = ("강세", "긍정 관찰", "중립", "주의 관찰", "약세")
 REQUIRED_AGENTS = ("macro", "sector", "interest")
 
 
@@ -37,54 +40,49 @@ def no_action(reason: str) -> dict:
     }
 
 
-def _valid_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
-
-
 def _verified_stocks(state: dict) -> list[dict]:
-    market = state.get("market_data") or []
-    sector = state.get("sector_data") or {}
-    groups = sector.get("groups") if isinstance(sector, dict) else None
+    market = state.get("market_data")
+    sector = state.get("sector_data")
 
-    if not isinstance(groups, dict):
+    if not isinstance(market, list) or not isinstance(sector, dict):
+        return []
+
+    groups = sector.get("groups")
+    if not isinstance(groups, dict) or set(groups) - set(TREND_ORDER):
         return []
 
     by_ticker = {}
-
     for stock in market:
         if not isinstance(stock, dict):
-            continue
+            return []
 
-        ticker = str(stock.get("ticker") or "").strip()
-
-        if not ticker:
-            continue
-
+        ticker = stock.get("ticker")
+        if not isinstance(ticker, str) or not re.fullmatch(r"[0-9]{6}", ticker):
+            return []
         if ticker in by_ticker:
             return []
 
-        if not all(
-            _valid_number(stock.get(key))
-            for key in (
-                "month_return",
-                "three_month_return",
-                "year_return",
-            )
-        ):
-            continue
+        name = stock.get("name")
+        if not isinstance(name, str) or not name.strip() or any(c in name for c in "\r\n"):
+            return []
 
-        by_ticker[ticker] = stock
+        # 기존 호출에서는 주가가 생략될 수 있지만, 제공된 주가는 검증합니다.
+        if "current_price" in stock:
+            price = stock["current_price"]
+            if not is_valid_number(price) or price <= 0:
+                return []
+
+        try:
+            momentum = analyze_momentum(stock)
+        except (ValueError, TypeError, OverflowError):
+            return []
+
+        by_ticker[ticker] = (stock, momentum)
 
     verified = []
     seen = set()
-
     for trend in TREND_ORDER:
         entries = groups.get(trend, [])
-
         if not isinstance(entries, list):
             return []
 
@@ -92,63 +90,64 @@ def _verified_stocks(state: dict) -> list[dict]:
             if not isinstance(item, dict):
                 return []
 
-            ticker = str(item.get("ticker") or "").strip()
-            source = by_ticker.get(ticker)
-
-            if not source or ticker in seen:
+            ticker = item.get("ticker")
+            if not isinstance(ticker, str) or ticker not in by_ticker or ticker in seen:
                 return []
 
-            score = round(
-                source["month_return"] * 0.5
-                + source["three_month_return"] * 0.3
-                + source["year_return"] * 0.2,
-                2,
-            )
+            source, momentum = by_ticker[ticker]
+            if trend != momentum["trend"]:
+                return []
 
-            month = source["month_return"]
-            three_month = source["three_month_return"]
-
-            expected = (
-                "강세" if score >= 30 and month >= 0 else
-                "긍정 관찰" if score >= 10 else
-                "약세" if score <= -20 else
-                "주의 관찰" if month <= -10 or three_month <= -10 else
-                "중립"
-            )
-
-            if trend != expected:
+            if item.get("name") != source["name"].strip():
                 return []
 
             if any(
-                item.get(key) != source.get(key)
-                for key in (
-                    "month_return",
-                    "three_month_return",
-                    "year_return",
-                )
+                not is_valid_number(item.get(key))
+                or item[key] != momentum[key]
+                for key in RETURN_FIELDS
             ):
                 return []
 
             if (
-                not _valid_number(item.get("momentum_score"))
-                or abs(item["momentum_score"] - score) > 0.011
+                not is_valid_number(item.get("momentum_score"))
+                or item["momentum_score"] != momentum["momentum_score"]
             ):
                 return []
 
-            seen.add(ticker)
+            if "current_price" in source or "current_price" in item:
+                price = item.get("current_price")
+                if not is_valid_number(price) or price != source.get("current_price"):
+                    return []
 
+            seen.add(ticker)
             verified.append({
                 "ticker": ticker,
-                "name": str(source.get("name") or ticker),
-                "trend": trend,
-                "month_return": month,
-                "three_month_return": three_month,
-                "year_return": source["year_return"],
-                "momentum_score": score,
+                "name": source["name"].strip(),
+                **momentum,
             })
 
     if set(by_ticker) != seen:
         return []
+
+    # 신규 검증 메타데이터가 있으면 일치 여부를 확인합니다.
+    if "distribution" in sector:
+        distribution = sector["distribution"]
+        if not isinstance(distribution, dict) or set(distribution) != set(TREND_ORDER):
+            return []
+        if any(type(distribution[t]) is not int or distribution[t] != len(groups.get(t, [])) for t in TREND_ORDER):
+            return []
+
+    if "validation" in sector:
+        validation = sector["validation"]
+        if not isinstance(validation, dict):
+            return []
+        expected = {"input_count": len(market), "valid_count": len(verified), "rejected_count": 0}
+        if any(type(validation.get(k)) is not int or validation[k] != v for k, v in expected.items()):
+            return []
+        if validation.get("rejected") != []:
+            return []
+        if any("current_price" not in stock for stock, _ in by_ticker.values()):
+            return []
 
     return verified
 
@@ -366,10 +365,9 @@ def call_decision_llm(context: dict) -> str:
 
 
 def make_decision(state: dict) -> dict:
-    context = build_decision_context(state)
-    statuses = context["agent_status"]
+    statuses = state.get("agent_status") or {}
 
-    if any(
+    if not isinstance(statuses, dict) or any(
         statuses.get(agent) != "success"
         for agent in REQUIRED_AGENTS
     ):
@@ -377,9 +375,13 @@ def make_decision(state: dict) -> dict:
             "필수 Agent 중 정상 완료되지 않은 분석이 있습니다."
         )
 
+    if not isinstance(state.get("market_data", []), list):
+        return no_action("시장 데이터 형식이 올바르지 않습니다.")
+
+    context = build_decision_context(state)
+
     sector_present = (
         "sector_data" in state
-        and state["sector_data"] is not None
     )
 
     if sector_present and not context["verified_stocks"]:

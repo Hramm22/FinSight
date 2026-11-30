@@ -1,3 +1,4 @@
+
 import unittest
 from unittest.mock import patch
 
@@ -6,6 +7,9 @@ from app.agents.macro_agent import (
     NO_DATA_NOTICE,
     analyze_macro,
     analyze_macro_with_status,
+)
+from app.agents.sector_agent import (
+    NO_DATA_NOTICE as SECTOR_NO_DATA_NOTICE,
 )
 from app.agents.supervisor_agent import supervisor_node
 from app.graph.briefing_graph import briefing_graph
@@ -161,9 +165,6 @@ class UpgradeTests(unittest.TestCase):
             "app.graph.briefing_graph.analyze_macro_with_status",
             side_effect=fake_macro,
         ), patch(
-            "app.graph.briefing_graph.analyze_sector",
-            return_value="섹터 분석",
-        ), patch(
             "app.graph.briefing_graph.get_market_interest_candidates",
             return_value=[],
         ), patch(
@@ -175,7 +176,12 @@ class UpgradeTests(unittest.TestCase):
         ), patch(
             "app.agents.supervisor_agent.call_supervisor_llm",
             side_effect=choose,
-        ):
+        ), patch(
+            "app.agents.decision_agent.call_decision_llm",
+            side_effect=AssertionError(
+                "데이터 부족 상태에서는 Decision LLM을 호출하면 안 됩니다."
+            ),
+        ) as mocked_decision:
             state = briefing_graph.invoke(
                 {
                     "news_data": NEWS,
@@ -190,11 +196,72 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertIn("503", calls[1])
 
+        self.assertEqual(
+            state["agent_status"]["sector"],
+            "no_data",
+        )
+
+        self.assertEqual(
+            state["agent_attempts"]["sector"],
+            1,
+        )
+
+        self.assertEqual(
+            state["sector_analysis"],
+            SECTOR_NO_DATA_NOTICE,
+        )
+
+        self.assertEqual(
+            state["sector_data"]["validation"]["input_count"],
+            0,
+        )
+
+        self.assertEqual(
+            state["sector_data"]["validation"]["valid_count"],
+            0,
+        )
+
+        self.assertEqual(
+            state["sector_data"]["validation"]["rejected_count"],
+            0,
+        )
+
+        self.assertTrue(
+            state["agent_errors"]["sector"]
+        )
+
+        self.assertIn(
+            "sector",
+            state["quality_feedback"],
+        )
+
+        self.assertEqual(
+            state["decision"]["action"],
+            "NO_ACTION",
+        )
+
+        self.assertIsNone(
+            state.get("trade_proposal")
+        )
+
+        mocked_decision.assert_not_called()
+
+        sector_routes = [
+            entry
+            for entry in state["routing_log"]
+            if entry["agent"] == "sector"
+        ]
+
+        self.assertEqual(
+            len(sector_routes),
+            1,
+        )
+
     def test_no_infinite_retry(self):
         state = {
             "agent_attempts": {
                 "macro": 2,
-                "sector": 2,
+                "sector": 1,
                 "interest": 2,
             },
             "agent_status": {
@@ -207,10 +274,17 @@ class UpgradeTests(unittest.TestCase):
             },
         }
 
-        result = supervisor_node(state)
+        with patch(
+            "app.agents.supervisor_agent.call_supervisor_llm"
+        ) as mocked_supervisor:
+            result = supervisor_node(state)
 
         self.assertEqual(result["next_agent"], "summary")
         self.assertEqual(result["agent_attempts"]["macro"], 2)
+        self.assertEqual(result["agent_attempts"]["sector"], 1)
+        self.assertEqual(result["agent_attempts"]["interest"], 2)
+
+        mocked_supervisor.assert_not_called()
 
 
 if __name__ == "__main__":
