@@ -5,7 +5,13 @@ import unittest
 from copy import deepcopy
 from unittest.mock import patch
 
-from app.agents.decision_agent import make_decision
+from app.agents.decision_agent import (
+    make_decision,
+    verify_interest_data,
+)
+from datetime import date
+from app.agents.interest_agent import analyze_interest_with_status
+from app.utils.interest_score import analyze_interest_score
 from app.agents.sector_agent import (
     NO_DATA_NOTICE,
     ERROR_NOTICE,
@@ -31,6 +37,37 @@ HOLD_RESPONSE = json.dumps(
 )
 
 
+
+def make_interest_collection():
+    price_date = date.today().isoformat()
+
+    candidate = {
+        "ticker": "005930",
+        "name": "\uc0bc\uc131\uc804\uc790",
+        "market": "KOSPI",
+        "current_price": 100000,
+        "price_date": price_date,
+        "price_source": "pykrx_daily",
+        "price_status": "success",
+        **analyze_interest_score(0, 10.0),
+        "news_evidence": [],
+        "reason": "\uc0c1\uc2b9\ub960 \uc0c1\uc704",
+    }
+
+    return {
+        "candidates": [candidate],
+        "status": "success",
+        "error": "",
+        "issues": [],
+        "market_status": {
+            "KOSPI": "success",
+            "KOSDAQ": "success",
+        },
+        "as_of_date": price_date,
+        "price_date": price_date,
+    }
+
+
 def make_stock(
     ticker="005930",
     name="삼성전자",
@@ -51,14 +88,18 @@ def make_stock(
 
 def make_state(market_data):
     result = analyze_sector_with_status(market_data)
+    interest = analyze_interest_with_status(
+        make_interest_collection()["candidates"]
+    )
 
     return {
         "news_data": deepcopy(NEWS),
         "market_data": market_data,
-        "interest_candidates": [],
+        "interest_candidates": interest["interest_data"]["candidates"],
+        "interest_data": interest["interest_data"],
         "macro_analysis": "정상 Macro 분석",
         "sector_analysis": result["analysis"],
-        "interest_analysis": "정상 Interest 분석",
+        "interest_analysis": interest["analysis"],
         "sector_data": result["sector_data"],
         "agent_attempts": {
             "macro": 1,
@@ -100,6 +141,7 @@ def format_mocked_summary(
 class SectorIntegrationTests(unittest.TestCase):
 
     def assert_decision_blocked(self, state):
+        self.assertTrue(verify_interest_data(state))
         original = deepcopy(state)
 
         with patch(
@@ -132,11 +174,8 @@ class SectorIntegrationTests(unittest.TestCase):
                 "error": "",
             },
         ), patch(
-            "app.graph.briefing_graph.get_market_interest_candidates",
-            return_value=[],
-        ), patch(
-            "app.graph.briefing_graph.analyze_market_interest",
-            return_value="정상 Interest 분석",
+            "app.graph.briefing_graph.collect_market_interest",
+            return_value=make_interest_collection(),
         ), patch(
             "app.agents.supervisor_agent.call_supervisor_llm",
             return_value={
@@ -159,6 +198,9 @@ class SectorIntegrationTests(unittest.TestCase):
             )
 
         self.assertEqual(market_data, original)
+
+        self.assertEqual(result["agent_status"]["interest"], "success")
+        self.assertTrue(verify_interest_data(result))
 
         self.assertEqual(
             result["agent_attempts"]["sector"],
@@ -183,6 +225,7 @@ class SectorIntegrationTests(unittest.TestCase):
 
     def test_valid_sector_allows_decision(self):
         state = make_state([make_stock()])
+        self.assertTrue(verify_interest_data(state))
 
         with patch(
             "app.agents.decision_agent.call_decision_llm",

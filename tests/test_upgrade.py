@@ -1,6 +1,10 @@
 
 import unittest
 from unittest.mock import patch
+from datetime import date
+from app.agents.interest_agent import analyze_interest_with_status
+from app.utils.interest_score import analyze_interest_score
+from app.agents.decision_agent import verify_interest_data
 
 from app.agents.macro_agent import (
     FALLBACK_NOTICE,
@@ -29,6 +33,37 @@ VALID = {
         }
     ]
 }
+
+
+
+def make_interest_collection():
+    price_date = date.today().isoformat()
+
+    candidate = {
+        "ticker": "005930",
+        "name": "\uc0bc\uc131\uc804\uc790",
+        "market": "KOSPI",
+        "current_price": 100000,
+        "price_date": price_date,
+        "price_source": "pykrx_daily",
+        "price_status": "success",
+        **analyze_interest_score(0, 10.0),
+        "news_evidence": [],
+        "reason": "\uc0c1\uc2b9\ub960 \uc0c1\uc704",
+    }
+
+    return {
+        "candidates": [candidate],
+        "status": "success",
+        "error": "",
+        "issues": [],
+        "market_status": {
+            "KOSPI": "success",
+            "KOSDAQ": "success",
+        },
+        "as_of_date": price_date,
+        "price_date": price_date,
+    }
 
 
 class UpgradeTests(unittest.TestCase):
@@ -165,11 +200,8 @@ class UpgradeTests(unittest.TestCase):
             "app.graph.briefing_graph.analyze_macro_with_status",
             side_effect=fake_macro,
         ), patch(
-            "app.graph.briefing_graph.get_market_interest_candidates",
-            return_value=[],
-        ), patch(
-            "app.graph.briefing_graph.analyze_market_interest",
-            return_value="관심 분석",
+            "app.graph.briefing_graph.collect_market_interest",
+            return_value=make_interest_collection(),
         ), patch(
             "app.graph.briefing_graph.create_final_summary",
             return_value="완료",
@@ -192,6 +224,8 @@ class UpgradeTests(unittest.TestCase):
 
         self.assertEqual(state["final_summary"], "완료")
         self.assertEqual(state["agent_status"]["macro"], "success")
+        self.assertEqual(state["agent_status"]["interest"], "success")
+        self.assertTrue(verify_interest_data(state))
         self.assertEqual(state["agent_attempts"]["macro"], 2)
         self.assertEqual(len(calls), 2)
         self.assertIn("503", calls[1])

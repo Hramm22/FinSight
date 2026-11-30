@@ -1,4 +1,3 @@
-
 import re
 
 
@@ -239,13 +238,66 @@ def format_sector_compact(sector_analysis: str) -> str:
     return "\n".join(output).strip()
 
 
+INTEREST_NO_DATA_NOTICE = (
+    "[Interest Agent 데이터 부족] 확인된 관심 후보 종목은 없습니다."
+)
+INTEREST_PARTIAL_NOTICE = (
+    "[Interest Agent 부분 분석] 일부 관심 종목 데이터가 불완전합니다."
+)
+INTEREST_ERROR_NOTICE = (
+    "[Interest Agent 분석 실패] 유효한 관심 종목 데이터를 분석하지 못했습니다."
+)
+INTEREST_STATUS_NOTICES = {
+    INTEREST_NO_DATA_NOTICE,
+    INTEREST_PARTIAL_NOTICE,
+    INTEREST_ERROR_NOTICE,
+}
+INTEREST_PARTIAL_COUNT_PATTERN = re.compile(
+    r"입력 [0-9]+개 / 분석 성공 [0-9]+개 / "
+    r"검증 실패 [0-9]+개 / 시세 미확인 [0-9]+개"
+)
+INTEREST_RANK_PATTERN = re.compile(r"^([①②③④⑤])\s+(.+)$")
+
+
+def _extract_interest_status(lines: list[str]) -> tuple[str, str]:
+    for index, line in enumerate(lines):
+        if INTEREST_RANK_PATTERN.fullmatch(line) or line == "종합":
+            break
+
+        if line not in INTEREST_STATUS_NOTICES:
+            continue
+
+        count_line = ""
+        if line == INTEREST_PARTIAL_NOTICE and index + 1 < len(lines):
+            candidate = lines[index + 1]
+            if INTEREST_PARTIAL_COUNT_PATTERN.fullmatch(candidate):
+                count_line = candidate
+
+        return line, count_line
+
+    return "", ""
+
+
 def format_interest_compact(interest_analysis: str) -> str:
+    lines = [
+        _clean_line(raw)
+        for raw in interest_analysis.splitlines()
+        if raw.strip()
+    ]
+    notice, count_line = _extract_interest_status(lines)
+    status_lines = [line for line in (notice, count_line) if line]
+
+    if notice in (INTEREST_NO_DATA_NOTICE, INTEREST_ERROR_NOTICE):
+        return "\n".join(status_lines)
+
     candidates = []
     current = None
 
-    for raw in interest_analysis.splitlines():
-        line = _clean_line(raw)
-        match = re.match(r"^([①②③④⑤])\s+(.+)$", line)
+    for line in lines:
+        if line == "종합":
+            break
+
+        match = INTEREST_RANK_PATTERN.fullmatch(line)
 
         if match:
             if current is not None:
@@ -257,7 +309,6 @@ def format_interest_compact(interest_analysis: str) -> str:
                 "type": "",
                 "details": [],
             }
-
             continue
 
         if current is None:
@@ -266,20 +317,27 @@ def format_interest_compact(interest_analysis: str) -> str:
         if line.startswith("구분:"):
             current["type"] = line.split(":", 1)[1].strip()
 
-        elif (
-            line.startswith("- 뉴스 언급:")
-            or line.startswith("- 등락률:")
-            or line.startswith("- 관심도 점수:")
-        ):
-            current["details"].append(line[2:].strip())
+        elif line.startswith((
+            "- 뉴스 언급:",
+            "- 등락률:",
+            "- 관심도 점수:",
+            "- 거래일:",
+        )):
+            detail = line[2:].strip()
+            if detail not in current["details"]:
+                current["details"].append(detail)
 
     if current is not None:
         candidates.append(current)
 
     if not candidates:
-        return "오늘 확인된 관심 후보 종목이 없습니다."
+        return "\n".join(status_lines) if status_lines else (
+            "오늘 확인된 관심 후보 종목이 없습니다."
+        )
 
-    output = []
+    output = status_lines.copy()
+    if output:
+        output.append("")
 
     for item in candidates[:5]:
         output.append(f"{item['rank']} {item['name']}")
@@ -288,9 +346,7 @@ def format_interest_compact(interest_analysis: str) -> str:
             output.append(f"   {item['type']}")
 
         if item["details"]:
-            output.append(
-                "   " + " | ".join(item["details"])
-            )
+            output.append("   " + " | ".join(item["details"]))
 
         output.append("")
 

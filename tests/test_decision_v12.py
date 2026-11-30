@@ -1,12 +1,16 @@
 import json
 import unittest
 from unittest.mock import patch
+from datetime import date
+from app.agents.interest_agent import analyze_interest_with_status
+from app.utils.interest_score import analyze_interest_score
 
 from app.agents.decision_agent import (
     _fact,
     build_decision_context,
     make_decision,
     parse_decision,
+    verify_interest_data,
 )
 
 
@@ -55,6 +59,71 @@ def state():
             "interest": "success",
         },
     }
+
+
+
+def make_interest_collection():
+    price_date = date.today().isoformat()
+
+    candidate = {
+        "ticker": "005930",
+        "name": "\uc0bc\uc131\uc804\uc790",
+        "market": "KOSPI",
+        "current_price": 100000,
+        "price_date": price_date,
+        "price_source": "pykrx_daily",
+        "price_status": "success",
+        **analyze_interest_score(0, 10.0),
+        "news_evidence": [],
+        "reason": "\uc0c1\uc2b9\ub960 \uc0c1\uc704",
+    }
+
+    return {
+        "candidates": [candidate],
+        "status": "success",
+        "error": "",
+        "issues": [],
+        "market_status": {
+            "KOSPI": "success",
+            "KOSDAQ": "success",
+        },
+        "as_of_date": price_date,
+        "price_date": price_date,
+    }
+
+
+
+def verified_interest_state():
+    test_state = state()
+
+    collection = make_interest_collection()
+
+    interest = analyze_interest_with_status(
+        collection["candidates"],
+        collection_status=collection["status"],
+        collection_error=collection["error"],
+    )
+
+    if interest["status"] != "success":
+        raise AssertionError(
+            "Interest fixture must be valid"
+        )
+
+    test_state["interest_data"] = interest["interest_data"]
+
+    test_state["interest_candidates"] = (
+        interest["interest_data"]["candidates"]
+    )
+
+    test_state["interest_analysis"] = interest["analysis"]
+
+    test_state["agent_errors"] = {
+        "macro": "",
+        "sector": "",
+        "interest": "",
+    }
+
+    return test_state
 
 
 class DecisionV12Tests(unittest.TestCase):
@@ -129,13 +198,18 @@ class DecisionV12Tests(unittest.TestCase):
             "evidence": ["상승 예상"],
         }, ensure_ascii=False)
 
-        result = make_decision(state())
+        test_state = verified_interest_state()
+        self.assertTrue(verify_interest_data(test_state))
+
+        result = make_decision(test_state)
+        mocked.assert_called_once()
 
         self.assertEqual(result["action"], "NO_ACTION")
 
     @patch("app.agents.decision_agent.call_decision_llm")
     def test_verified_trade_still_only_proposal(self, mocked):
-        test_state = state()
+        test_state = verified_interest_state()
+        self.assertTrue(verify_interest_data(test_state))
         context = build_decision_context(test_state)
 
         stock = next(
@@ -156,7 +230,10 @@ class DecisionV12Tests(unittest.TestCase):
 
         result = make_decision(test_state)
 
+        mocked.assert_called_once()
         self.assertEqual(result["action"], "PROPOSE_TRADE")
+        self.assertEqual(result["ticker"], "005930")
+        self.assertEqual(result["side"], "BUY")
         self.assertNotIn("전망", result["reason"])
         self.assertEqual(result["evidence"], [fact])
 

@@ -5,6 +5,7 @@ import re
 from dotenv import load_dotenv
 from google.genai import types
 
+from app.agents.interest_agent import build_interest_json
 from app.utils.gemini_client import GeminiPolicy, generate_content
 from app.utils.momentum import (
     RETURN_FIELDS,
@@ -152,9 +153,46 @@ def _verified_stocks(state: dict) -> list[dict]:
     return verified
 
 
+def verify_interest_data(state: dict) -> bool:
+    candidates = state.get("interest_candidates")
+    stored = state.get("interest_data")
+    errors = state.get("agent_errors", {})
+
+    if not isinstance(candidates, list) or not candidates:
+        return False
+    if not isinstance(stored, dict) or not isinstance(errors, dict):
+        return False
+    if errors.get("interest", "") != "":
+        return False
+
+    try:
+        rebuilt = build_interest_json(candidates)
+        validation = rebuilt["validation"]
+        if (
+            validation["valid_count"] != len(candidates)
+            or validation["rejected_count"] != 0
+            or validation["missing_price_count"] != 0
+        ):
+            return False
+
+        def canonical(value):
+            return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False)
+
+        return (
+            canonical(stored) == canonical(rebuilt)
+            and canonical(candidates) == canonical(rebuilt["candidates"])
+        )
+    except (ValueError, TypeError, OverflowError, KeyError):
+        return False
+
+
 def build_decision_context(state: dict) -> dict:
     market = state.get("market_data") or []
-    candidates = state.get("interest_candidates") or []
+    candidates = (
+        state["interest_data"]["top_candidates"]
+        if "interest_data" in state and verify_interest_data(state)
+        else []
+    )
 
     stocks = []
 
@@ -189,6 +227,9 @@ def build_decision_context(state: dict) -> dict:
                     "news_count",
                     "change_rate",
                     "interest_score",
+                    "score_basis",
+                    "price_date",
+                    "price_source",
                 )
             })
 
@@ -200,6 +241,7 @@ def build_decision_context(state: dict) -> dict:
         "stocks": stocks[:30],
         "interests": interests[:30],
         "verified_stocks": _verified_stocks(state)[:30],
+        "interest_verified": verify_interest_data(state),
     }
 
 
@@ -346,6 +388,8 @@ def call_decision_llm(context: dict) -> str:
         "evidence는 반드시 문자열 배열입니다. HOLD, RESEARCH, NO_ACTION에서는 빈 배열 []을 사용하세요. "
         "PROPOSE_TRADE라면 verified_stocks의 해당 종목을 선택하고 evidence에 해당 종목의 "
         "'종목명(티커): 분류, 1개월 X%, 3개월 Y%, 1년 Z%, 모멘텀 점수 S' 형식의 사실 문장을 정확히 한 개 넣으세요. "
+        "interest_verified가 false이면 거래를 제안하지 마세요. "
+        "관심도 점수는 투자 추천이나 수익 예측이 아닙니다. "
         "주문 수량, 금액, 체결을 생성하지 마세요.\n"
         + json.dumps(context, ensure_ascii=False, default=str)
     )
@@ -378,6 +422,9 @@ def make_decision(state: dict) -> dict:
     if not isinstance(state.get("market_data", []), list):
         return no_action("시장 데이터 형식이 올바르지 않습니다.")
 
+    if "interest_data" in state and not verify_interest_data(state):
+        return no_action("Interest 후보와 구조화 데이터를 교차 검증할 수 없습니다.")
+
     context = build_decision_context(state)
 
     sector_present = (
@@ -394,6 +441,9 @@ def make_decision(state: dict) -> dict:
             call_decision_llm(context),
             context,
         )
+
+        if decision["action"] == "PROPOSE_TRADE" and not context["interest_verified"]:
+            return no_action("검증된 Interest 데이터가 없어 거래를 제안할 수 없습니다.")
 
         if not context["verified_stocks"]:
             if decision["action"] in {"HOLD", "RESEARCH"}:
