@@ -109,9 +109,11 @@ class InterestIntegrationTests(unittest.TestCase):
                 self.assertEqual(g.proposal_node(initial)['trade_proposal']['status'], 'rejected')
 
     def test_proposal_never_executes(self):
-        initial = state()
-        initial['decision'] = {'ticker': '005930', 'side': 'BUY', 'reason': 'fixture', 'evidence': []}
-        initial['market_data'] = [{'ticker': '005930'}]
+        from test_sector_integration import make_state, make_stock
+        initial = make_state([make_stock()])
+        fact = d._fact(d.build_decision_context(initial)["verified_stocks"][0])
+        initial['decision'] = {'action': 'PROPOSE_TRADE', 'ticker': '005930',
+                               'side': 'BUY', 'reason': 'fixture', 'evidence': [fact]}
         proposal = g.proposal_node(initial)['trade_proposal']
         self.assertEqual(proposal['status'], 'awaiting_approval')
         self.assertIs(proposal['executed'], False)

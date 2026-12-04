@@ -1,6 +1,6 @@
 from langgraph.graph import END, StateGraph
 
-from app.agents.decision_agent import make_decision
+from app.agents.decision_agent import make_decision, revalidate_trade_proposal
 from app.agents.interest_agent import ERROR_NOTICE, analyze_interest_with_status
 from app.agents.macro_agent import analyze_macro_with_status
 from app.agents.sector_agent import analyze_sector_with_status
@@ -125,19 +125,10 @@ def research_node(state):
 
 
 def proposal_node(state):
-    decision = state["decision"]
-    statuses = state.get("agent_status", {})
-    if not isinstance(statuses, dict) or any(
-        statuses.get(agent) != "success" for agent in ("macro", "sector", "interest")
-    ):
-        return {"trade_proposal": {"status": "rejected", "reason": "필수 Agent 상태 검증 실패"}}
+    decision = revalidate_trade_proposal(state)
+    if decision["action"] != "PROPOSE_TRADE":
+        return {"trade_proposal": {"status": "rejected", "reason": decision["reason"]}}
     ticker = decision["ticker"]
-    matches = [
-        item for item in state.get("market_data", [])
-        if isinstance(item, dict) and str(item.get("ticker")) == ticker
-    ]
-    if len(matches) != 1:
-        return {"trade_proposal": {"status": "rejected", "reason": "종목 데이터 검증 실패"}}
     return {
         "trade_proposal": {
             "status": "awaiting_approval",

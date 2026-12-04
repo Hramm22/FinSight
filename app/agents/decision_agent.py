@@ -186,11 +186,23 @@ def verify_interest_data(state: dict) -> bool:
         return False
 
 
+def _agents_ready(state: dict) -> bool:
+    statuses = state.get("agent_status")
+    errors = state.get("agent_errors", {})
+    return (
+        isinstance(statuses, dict)
+        and isinstance(errors, dict)
+        and all(statuses.get(agent) == "success" for agent in REQUIRED_AGENTS)
+        and all(errors.get(agent, "") == "" for agent in REQUIRED_AGENTS)
+    )
+
+
 def build_decision_context(state: dict) -> dict:
+    interest_verified = verify_interest_data(state)
     market = state.get("market_data") or []
     candidates = (
         state["interest_data"]["top_candidates"]
-        if "interest_data" in state and verify_interest_data(state)
+        if interest_verified
         else []
     )
 
@@ -241,8 +253,28 @@ def build_decision_context(state: dict) -> dict:
         "stocks": stocks[:30],
         "interests": interests[:30],
         "verified_stocks": _verified_stocks(state)[:30],
-        "interest_verified": verify_interest_data(state),
+        "interest_verified": interest_verified,
     }
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("중복 JSON 키")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value):
+    raise ValueError(f"허용되지 않는 JSON 숫자: {value}")
+
+
+def _finite_json_float(value):
+    number = float(value)
+    if not is_valid_number(number):
+        raise ValueError("유한하지 않은 JSON 숫자")
+    return number
 
 
 def parse_decision(raw: str, context: dict) -> dict:
@@ -254,12 +286,14 @@ def parse_decision(raw: str, context: dict) -> dict:
             flags=re.I,
         )
 
-        data = json.loads(cleaned)
+        data = json.loads(cleaned, object_pairs_hook=_unique_json_object,
+                          parse_constant=_reject_json_constant, parse_float=_finite_json_float)
 
-    except (ValueError, TypeError, AttributeError):
+    except (ValueError, TypeError, AttributeError, RecursionError):
         return no_action("LLM 응답이 유효한 JSON이 아닙니다.")
 
-    if not isinstance(data, dict) or data.get("action") not in ACTIONS:
+    if (not isinstance(data, dict) or not isinstance(data.get("action"), str)
+            or data["action"] not in ACTIONS):
         return no_action("허용되지 않은 행동입니다.")
 
     action = data["action"]
@@ -268,8 +302,12 @@ def parse_decision(raw: str, context: dict) -> dict:
     if not isinstance(reason, str) or not reason.strip():
         return no_action("판단 근거가 없습니다.")
 
-    ticker = str(data.get("ticker") or "").strip()
-    side = str(data.get("side") or "").upper().strip()
+    ticker = data.get("ticker", "")
+    side = data.get("side", "")
+    if not isinstance(ticker, str) or not isinstance(side, str):
+        return no_action("종목 또는 거래 방향 형식이 잘못되었습니다.")
+    ticker = ticker.strip()
+    side = side.upper().strip()
     evidence = data.get("evidence")
 
     if action != "PROPOSE_TRADE" and evidence is None:
@@ -286,7 +324,7 @@ def parse_decision(raw: str, context: dict) -> dict:
         if (
             ticker not in allowed
             or side not in {"BUY", "SELL"}
-            or not evidence
+            or len(evidence) != 1
         ):
             return no_action(
                 "주문 제안의 종목, 방향 또는 근거가 유효하지 않습니다."
@@ -316,7 +354,7 @@ def _fact(stock: dict) -> str:
 
 def validate_decision(decision: dict, context: dict) -> dict:
     if decision["action"] == "NO_ACTION":
-        return decision
+        return no_action("추가 조치를 선택하지 않았습니다.")
 
     stocks = context.get("verified_stocks") or []
 
@@ -405,46 +443,36 @@ def call_decision_llm(context: dict) -> str:
         policy=DECISION_POLICY,
     )
 
-    return (response.text or "").strip()
+    candidates = getattr(response, "candidates", None)
+    if not candidates or len(candidates) != 1:
+        raise ValueError("Decision 응답 후보가 유효하지 않습니다.")
+    finish = getattr(candidates[0], "finish_reason", None)
+    if getattr(finish, "name", finish) != "STOP":
+        raise ValueError("Decision 응답이 정상 종료되지 않았습니다.")
+    text = getattr(response, "text", None)
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("Decision 응답이 비어 있습니다.")
+    return text.strip()
 
 
 def make_decision(state: dict) -> dict:
-    statuses = state.get("agent_status") or {}
-
-    if not isinstance(statuses, dict) or any(
-        statuses.get(agent) != "success"
-        for agent in REQUIRED_AGENTS
-    ):
-        return no_action(
-            "필수 Agent 중 정상 완료되지 않은 분석이 있습니다."
-        )
-
-    if not isinstance(state.get("market_data", []), list):
-        return no_action("시장 데이터 형식이 올바르지 않습니다.")
-
-    if "interest_data" in state and not verify_interest_data(state):
-        return no_action("Interest 후보와 구조화 데이터를 교차 검증할 수 없습니다.")
-
-    context = build_decision_context(state)
-
-    sector_present = (
-        "sector_data" in state
-    )
-
-    if sector_present and not context["verified_stocks"]:
-        return no_action(
-            "시장 수익률과 Sector 분류를 교차 검증할 수 없습니다."
-        )
-
     try:
-        decision = parse_decision(
-            call_decision_llm(context),
-            context,
-        )
+        if not isinstance(state, dict) or not _agents_ready(state):
+            return no_action("필수 Agent 상태 또는 오류 정보가 정상적이지 않습니다.")
+        if not isinstance(state.get("market_data", []), list):
+            return no_action("시장 데이터 형식이 올바르지 않습니다.")
 
+        context = build_decision_context(state)
+        if "interest_data" in state and not context["interest_verified"]:
+            return no_action("Interest 후보와 구조화 데이터를 교차 검증할 수 없습니다.")
+        if "sector_data" in state and not context["verified_stocks"]:
+            return no_action("시장 수익률과 Sector 분류를 교차 검증할 수 없습니다.")
+
+        decision = parse_decision(call_decision_llm(context), context)
+        if decision["action"] == "NO_ACTION":
+            return no_action("추가 조치를 선택하지 않았거나 판단 응답이 유효하지 않습니다.")
         if decision["action"] == "PROPOSE_TRADE" and not context["interest_verified"]:
             return no_action("검증된 Interest 데이터가 없어 거래를 제안할 수 없습니다.")
-
         if not context["verified_stocks"]:
             if decision["action"] in {"HOLD", "RESEARCH"}:
                 return {
@@ -452,17 +480,27 @@ def make_decision(state: dict) -> dict:
                     "reason": "검증된 Sector 데이터가 없어 판단 근거를 확인할 수 없습니다. 관찰 또는 추가 확인이 필요합니다.",
                     "evidence": [],
                 }
-
-            if decision["action"] == "PROPOSE_TRADE":
-                return no_action(
-                    "Sector 검증 데이터가 없어 거래를 제안할 수 없습니다."
-                )
-
-            return decision
-
+            return no_action("Sector 검증 데이터가 없어 거래를 제안할 수 없습니다.")
         return validate_decision(decision, context)
-
     except Exception as exc:
-        return no_action(
-            f"Decision Agent 호출 실패: {type(exc).__name__}"
-        )
+        return no_action(f"Decision Agent 호출 실패: {type(exc).__name__}")
+
+
+def revalidate_trade_proposal(state: dict) -> dict:
+    try:
+        if not isinstance(state, dict) or not _agents_ready(state):
+            return no_action("필수 Agent 상태 검증 실패")
+        if not isinstance(state.get("market_data"), list):
+            return no_action("시장 데이터 형식 검증 실패")
+        decision = state.get("decision")
+        if not isinstance(decision, dict) or decision.get("action") != "PROPOSE_TRADE":
+            return no_action("거래 제안 행동 검증 실패")
+        if decision.get("side") not in ("BUY", "SELL"):
+            return no_action("거래 방향 검증 실패")
+        context = build_decision_context(state)
+        if not context["interest_verified"] or not context["verified_stocks"]:
+            return no_action("구조화 데이터 재검증 실패")
+        checked = parse_decision(json.dumps(decision, ensure_ascii=False, allow_nan=False), context)
+        return validate_decision(checked, context)
+    except Exception as exc:
+        return no_action(f"거래 제안 재검증 실패: {type(exc).__name__}")
