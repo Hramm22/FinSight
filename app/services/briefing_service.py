@@ -1,9 +1,11 @@
 import json
 import logging
 
-from app.collectors.market_collector import get_watchlist_summaries
+from app.collectors.market_collector import collect_market_summaries
+from app.utils.market_collection import validate_market_collection
 from app.collectors.market_interest_collector import collect_market_interest
-from app.collectors.news_collector import get_all_news
+from app.collectors.news_collector import collect_news
+from app.utils.news_collection import validate_news_collection
 from app.db.database import Base, SessionLocal, engine
 from app.db.models import Briefing
 from app.graph.briefing_graph import briefing_graph
@@ -39,7 +41,10 @@ def build_extra_tickers_from_interest_candidates(
 
 
 def create_briefing_data() -> dict:
-    news_data = get_all_news()
+    news = collect_news()
+    news_data = news["news_data"]
+    news_collection = news["news_collection"]
+    validate_news_collection(news_data, news_collection)
 
     try:
         interest_collection = collect_market_interest(news_data=news_data)
@@ -70,15 +75,19 @@ def create_briefing_data() -> dict:
         limit=5,
     )
 
-    market_data = get_watchlist_summaries(
+    market = collect_market_summaries(
         news_data=news_data,
         extra_tickers=extra_tickers,
         max_count=15,
     )
+    validate_market_collection(market["market_data"], market["market_collection"])
 
     return {
-        "market_data": market_data,
+        "require_cross_collection": True,
+        "market_data": market["market_data"],
+        "market_collection": market["market_collection"],
         "news_data": news_data,
+        "news_collection": news_collection,
         "prefetched_interest": interest_collection,
     }
 
@@ -214,9 +223,12 @@ if __name__ == "__main__":
 
     result = briefing_graph.invoke(
         {
+            "require_cross_collection": True,
             "news_data": briefing_data["news_data"],
             "market_data": briefing_data["market_data"],
             "prefetched_interest": briefing_data["prefetched_interest"],
+            "market_collection": briefing_data["market_collection"],
+            "news_collection": briefing_data["news_collection"],
         }
     )
 

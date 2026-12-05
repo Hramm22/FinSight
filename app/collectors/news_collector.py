@@ -6,6 +6,12 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import feedparser
+import requests
+
+from app.utils.news_collection import (
+    FEED_LIMIT, NEWS_LIMIT, build_news_metadata, feed_status,
+    news_identity, validate_news_row,
+)
 
 RSS_FEEDS = {
     "연합뉴스 경제": "https://www.yna.co.kr/rss/economy.xml",
@@ -185,51 +191,59 @@ def build_news_item(
     }
 
 
-def get_news_from_feed(
-    source_name: str,
-    rss_url: str,
-    limit: int = 10,
-) -> list[dict]:
+RSS_TIMEOUT = (3.0, 10.0)
+
+
+def _collect_feed(source_name, rss_url, cutoff, limit=FEED_LIMIT):
     print(f"[INFO] {source_name} 뉴스 수집 시작")
+    rows = []
+    rejected = 0
+    error = ""
+    try:
+        response = requests.get(rss_url, timeout=RSS_TIMEOUT)
+        response.raise_for_status()
+        feed = feedparser.parse(response.content)
+        entries = feed.get("entries")
+        if not isinstance(entries, list) or not feed.get("version"):
+            raise ValueError("RSS 응답 형식 오류")
+        if feed.get("bozo"):
+            error = "rss_parse_warning"
+        for entry in entries:
+            if len(rows) >= limit:
+                break
+            try:
+                if not isinstance(entry, dict):
+                    raise ValueError("뉴스 항목 형식 오류")
+                published_struct = entry.get("published_parsed") or entry.get("updated_parsed")
+                if published_struct is None or len(published_struct) < 6:
+                    raise ValueError("발행 시각 누락")
+                published = datetime(*published_struct[:6], tzinfo=timezone.utc).isoformat()
+                title, link = entry.get("title"), entry.get("link")
+                if not isinstance(title, str) or not isinstance(link, str):
+                    raise ValueError("제목 또는 링크 형식 오류")
+                row = build_news_item(source_name, " ".join(title.split()), link.strip(), published)
+                validate_news_row(row, cutoff, expected_source=source_name)
+                rows.append(row)
+            except (ValueError, TypeError, OverflowError, IndexError):
+                rejected += 1
+    except Exception as exc:
+        error = f"{type(exc).__name__}"
+        print(f"[WARNING] {source_name} 뉴스 수집 실패: {error}")
+    result = {
+        "status": feed_status(len(rows), rejected, error),
+        "collected_count": len(rows), "rejected_count": rejected, "error": error,
+    }
+    print(f"[INFO] {source_name}: {len(rows)}개 수집 / 제외 {rejected}개 / 상태 {result['status']}")
+    return rows, result
 
-    feed = feedparser.parse(rss_url)
-    news_list = []
 
-    for entry in feed.entries:
-        if len(news_list) >= limit:
-            break
-
-        published_struct = (
-            entry.get("published_parsed")
-            or entry.get("updated_parsed")
-        )
-
-        if published_struct is None:
-            print("[WARNING] 발행 시각 없는 뉴스 제외")
-            continue
-
-        published = datetime(
-            *published_struct[:6],
-            tzinfo=timezone.utc,
-        ).isoformat()
-
-        title = entry.get("title", "").strip()
-        link = entry.get("link", "").strip()
-
-        if not title or not link:
-            continue
-
-        news_list.append(
-            build_news_item(
-                source=source_name,
-                title=title,
-                link=link,
-                published_at=published,
-            )
-        )
-
-    print(f"[INFO] {source_name}: {len(news_list)}개 수집")
-    return news_list
+def get_news_from_feed(source_name: str, rss_url: str, limit: int = 10) -> list[dict]:
+    if type(limit) is not int or limit < 1:
+        raise ValueError("limit은 양의 정수여야 합니다.")
+    rows, result = _collect_feed(source_name, rss_url, datetime.now(KST), limit)
+    if result["status"] == "error":
+        raise RuntimeError(f"{source_name} 뉴스 수집 실패: {result['error'] or 'invalid_entries'}")
+    return rows
 
 
 def remove_duplicate_news(news_list: list[dict]) -> list[dict]:
@@ -257,15 +271,28 @@ def prioritize_market_news(
     )[:limit]
 
 
-def get_all_news() -> list[dict]:
+def collect_news() -> dict:
+    cutoff = datetime.now(KST)
     all_news = []
-
+    feeds = {}
     for source_name, rss_url in RSS_FEEDS.items():
-        news = get_news_from_feed(source_name, rss_url)
-        all_news.extend(news)
+        rows, feeds[source_name] = _collect_feed(source_name, rss_url, cutoff)
+        all_news.extend(rows)
 
-    unique_news = remove_duplicate_news(all_news)
-    return prioritize_market_news(unique_news)
+    unique = []
+    seen = set()
+    for row in all_news:
+        key = news_identity(row["link"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(row)
+    selected = prioritize_market_news(unique, NEWS_LIMIT)
+    metadata = build_news_metadata(selected, feeds, cutoff.isoformat(), len(all_news) - len(unique))
+    return {"news_data": selected, "news_collection": metadata}
+
+
+def get_all_news() -> list[dict]:
+    return collect_news()["news_data"]
 
 
 def load_historical_news(

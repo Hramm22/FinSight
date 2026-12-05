@@ -1,9 +1,9 @@
 import logging
 import re
-from datetime import date, timedelta
+from datetime import date
+from concurrent.futures import ThreadPoolExecutor
 
 import requests
-from pykrx import stock
 
 from app.collectors.news_collector import get_all_news
 from app.utils.interest_score import (
@@ -11,11 +11,14 @@ from app.utils.interest_score import (
     calculate_interest_score,
     validate_change_rate,
 )
-from app.utils.momentum import is_valid_number
+from app.utils.daily_quote import (
+    DIRECTIONS, parse_signed_integer, parse_trade_date, validate_npay_quote,
+)
 
 logger = logging.getLogger(__name__)
 NPAY_URL = "https://stock.naver.com/api/domestic/market/stock/default"
 PAGE_SIZE = 20
+QUOTE_MAX_WORKERS = 3
 HEADERS = {"User-Agent": "Mozilla/5.0", "Accept": "application/json",
            "Referer": "https://stock.naver.com/market/stock/kr/stocklist/upper"}
 MARKETS = {0: "KOSPI", 1: "KOSDAQ"}
@@ -205,28 +208,47 @@ def count_news_mentions(news_data: list[dict], stock_aliases: dict[str, list[str
 def get_daily_quote(ticker: str, as_of_date: date) -> dict:
     if not valid_ticker(ticker):
         raise ValueError("잘못된 티커")
-    start = as_of_date - timedelta(days=15)
-    frame = stock.get_market_ohlcv_by_date(start.strftime("%Y%m%d"), as_of_date.strftime("%Y%m%d"), ticker)
-    if frame.empty or not {"종가", "등락률"}.issubset(frame.columns):
-        raise ValueError("일별 시세 데이터 없음")
-    frame = frame.sort_index()
-    frame = frame[frame.index.date <= as_of_date]
-    if frame.empty or frame.index.has_duplicates:
-        raise ValueError("유효한 거래일 데이터 없음 또는 중복")
-    row = frame.iloc[-1]
-    price_date = frame.index[-1].date()
-    price, rate = row["종가"], row["등락률"]
-    price = price.item() if hasattr(price, "item") else price
-    rate = rate.item() if hasattr(rate, "item") else rate
-    if not is_valid_number(price) or price <= 0 or int(price) != price:
-        raise ValueError("유효하지 않은 종가")
-    rate = validate_change_rate(rate)
-    if rate is None:
-        raise ValueError("등락률 누락")
-    if (as_of_date - price_date).days > 7:
+    if type(as_of_date) is not date or as_of_date > date.today():
+        raise ValueError("잘못된 조회 기준일")
+    response = requests.get(
+        f"https://m.stock.naver.com/api/stock/{ticker}/price",
+        headers=HEADERS, timeout=10, params={"pageSize": 10, "page": 1},
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, list) or not payload or len(payload) > 10:
+        raise ValueError("일별 시세 응답 형식 오류")
+    rows = {}
+    for row in payload:
+        if not isinstance(row, dict):
+            raise ValueError("일별 시세 행 형식 오류")
+        if "itemCode" in row and row["itemCode"] != ticker:
+            raise ValueError("일별 시세 종목 불일치")
+        day = parse_trade_date(row.get("localTradedAt"))
+        if day > date.today() or day in rows:
+            raise ValueError("미래 또는 중복 거래일")
+        rows[day] = row
+    # Historical as-of queries may legitimately return newer rows; never use them.
+    eligible = [day for day in rows if day <= as_of_date]
+    if not eligible:
+        raise ValueError("기준일 이전 시세 없음")
+    day = max(eligible)
+    if (as_of_date - day).days > 7:
         raise ValueError("최근 7일 이내 거래일 데이터 없음")
-    return {"current_price": int(price), "change_rate": rate, "price_date": price_date.isoformat(),
-            "price_source": "pykrx_daily", "price_status": "success"}
+    row = rows[day]
+    if not isinstance(row.get("closePrice"), str) or not isinstance(row.get("fluctuationsRatio"), str):
+        raise ValueError("종가 또는 등락률 형식 오류")
+    price = clean_number(row["closePrice"])
+    amount = parse_signed_integer(row.get("compareToPreviousClosePrice"))
+    rate = clean_percent(row.get("fluctuationsRatio", ""))
+    direction = row.get("compareToPreviousPrice")
+    if (not isinstance(direction, dict) or not isinstance(direction.get("code"), str)
+            or DIRECTIONS.get(direction["code"]) != direction.get("name")
+            or direction.get("name") is None):
+        raise ValueError("등락 방향 정보 오류")
+    evidence = validate_npay_quote(price, rate, price - amount, amount, direction["name"])
+    return {"current_price": price, "change_rate": rate, "price_date": day.isoformat(),
+            "price_source": "npay_daily", "price_status": "success", **evidence}
 
 
 def collect_market_interest(news_data: list[dict] | None = None) -> dict:
@@ -258,15 +280,21 @@ def collect_market_interest(news_data: list[dict] | None = None) -> dict:
             identities[ticker] = {"ticker": ticker, "name": name, "market": "KOSPI", "discovered": False, "aliases": aliases}
     as_of_date = date.today()
     pending = []
-    for ticker, identity in identities.items():
-        evidence = [title for title in titles if any(matches_alias(title, alias) for alias in identity["aliases"])]
-        try:
-            quote = get_daily_quote(ticker, as_of_date)
-        except Exception as error:
-            issues.append(f"{ticker} 시세 조회 실패: {type(error).__name__}: {error}")
-            quote = {"current_price": None, "change_rate": None, "price_date": None,
-                     "price_source": None, "price_status": "unavailable"}
-        pending.append((identity, evidence, quote))
+    if identities:
+        with ThreadPoolExecutor(max_workers=QUOTE_MAX_WORKERS) as executor:
+            futures = {
+                ticker: executor.submit(get_daily_quote, ticker, as_of_date)
+                for ticker in identities
+            }
+            for ticker, identity in identities.items():
+                evidence = [title for title in titles if any(matches_alias(title, alias) for alias in identity["aliases"])]
+                try:
+                    quote = futures[ticker].result()
+                except Exception as error:
+                    issues.append(f"{ticker} 시세 조회 실패: {type(error).__name__}: {error}")
+                    quote = {"current_price": None, "change_rate": None, "price_date": None,
+                             "price_source": None, "price_status": "unavailable"}
+                pending.append((identity, evidence, quote))
     dates = [quote["price_date"] for _, _, quote in pending if quote["price_date"] is not None]
     reference_date = max(dates, default=None)
     candidates = []

@@ -52,13 +52,18 @@ def generate_briefing_result() -> dict:
     """
     briefing_data = create_briefing_data()
 
-    graph_result = briefing_graph.invoke(
-        {
-            "news_data": briefing_data["news_data"],
-            "market_data": briefing_data["market_data"],
-            "prefetched_interest": briefing_data.get("prefetched_interest"),
-        }
-    )
+    graph_input = {
+        "news_data": briefing_data["news_data"],
+        "market_data": briefing_data["market_data"],
+        "prefetched_interest": briefing_data.get("prefetched_interest"),
+    }
+    if "market_collection" in briefing_data:
+        graph_input["market_collection"] = briefing_data["market_collection"]
+    if "news_collection" in briefing_data:
+        graph_input["news_collection"] = briefing_data["news_collection"]
+    if "require_cross_collection" in briefing_data:
+        graph_input["require_cross_collection"] = briefing_data["require_cross_collection"]
+    graph_result = briefing_graph.invoke(graph_input)
 
     return {
         "market_data": briefing_data["market_data"],
@@ -67,6 +72,9 @@ def generate_briefing_result() -> dict:
         "sector_analysis": graph_result.get("sector_analysis", ""),
         "interest_analysis": graph_result.get("interest_analysis", ""),
         "final_summary": graph_result.get("final_summary", ""),
+        **{key: graph_result[key] for key in ("interest_collection", "cross_collection") if key in graph_result},
+        **({"market_collection": briefing_data["market_collection"]} if "market_collection" in briefing_data else {}),
+        **({"news_collection": briefing_data["news_collection"]} if "news_collection" in briefing_data else {}),
     }
 
 
@@ -136,6 +144,9 @@ def run_briefing():
             "sector_analysis": result["sector_analysis"],
             "interest_analysis": result["interest_analysis"],
             "ai_summary": result["final_summary"],
+            **{key: result[key] for key in ("interest_collection", "cross_collection") if key in result},
+            **({"market_collection": result["market_collection"]} if "market_collection" in result else {}),
+            **({"news_collection": result["news_collection"]} if "news_collection" in result else {}),
         }
 
     except HTTPException:

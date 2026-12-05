@@ -6,6 +6,9 @@ from dotenv import load_dotenv
 from google.genai import types
 
 from app.agents.interest_agent import build_interest_json
+from app.utils.market_collection import validate_market_collection
+from app.utils.news_collection import validate_news_collection
+from app.utils.cross_collection import cross_collection_required, validate_cross_collection
 from app.utils.gemini_client import GeminiPolicy, generate_content
 from app.utils.momentum import (
     RETURN_FIELDS,
@@ -187,6 +190,25 @@ def verify_interest_data(state: dict) -> bool:
 
 
 def _agents_ready(state: dict) -> bool:
+    if "news_collection" in state or "macro_news_collection" in state:
+        try:
+            metadata = state["news_collection"]
+            if validate_news_collection(state.get("news_data"), metadata) != "success":
+                return False
+            if state.get("macro_news_collection") != metadata:
+                return False
+        except (ValueError, TypeError, OverflowError, KeyError):
+            return False
+    sector = state.get("sector_data")
+    if "market_collection" in state or (isinstance(sector, dict) and "collection" in sector):
+        try:
+            metadata = state["market_collection"]
+            if validate_market_collection(state.get("market_data"), metadata) != "success":
+                return False
+            if not isinstance(sector, dict) or sector.get("collection") != metadata:
+                return False
+        except (ValueError, TypeError, OverflowError, KeyError):
+            return False
     statuses = state.get("agent_status")
     errors = state.get("agent_errors", {})
     return (
@@ -457,7 +479,13 @@ def call_decision_llm(context: dict) -> str:
 
 def make_decision(state: dict) -> dict:
     try:
-        if not isinstance(state, dict) or not _agents_ready(state):
+        if not isinstance(state, dict):
+            return no_action("상태 데이터 형식 오류")
+        if cross_collection_required(state):
+            check = validate_cross_collection(state)
+            if check["status"] != "success":
+                return no_action("; ".join(check["issues"]))
+        if not _agents_ready(state):
             return no_action("필수 Agent 상태 또는 오류 정보가 정상적이지 않습니다.")
         if not isinstance(state.get("market_data", []), list):
             return no_action("시장 데이터 형식이 올바르지 않습니다.")
@@ -488,7 +516,13 @@ def make_decision(state: dict) -> dict:
 
 def revalidate_trade_proposal(state: dict) -> dict:
     try:
-        if not isinstance(state, dict) or not _agents_ready(state):
+        if not isinstance(state, dict):
+            return no_action("상태 데이터 형식 오류")
+        if cross_collection_required(state):
+            check = validate_cross_collection(state)
+            if check["status"] != "success":
+                return no_action("; ".join(check["issues"]))
+        if not _agents_ready(state):
             return no_action("필수 Agent 상태 검증 실패")
         if not isinstance(state.get("market_data"), list):
             return no_action("시장 데이터 형식 검증 실패")

@@ -2,7 +2,6 @@ import unittest
 from datetime import date, timedelta
 from unittest.mock import Mock, patch
 
-import pandas as pd
 from app.collectors import market_interest_collector as c
 
 
@@ -106,11 +105,26 @@ class MarketInterestCollectorTests(unittest.TestCase):
         self.assertEqual(parse.call_count, 3)
         self.assertEqual(result['stocks'][0]['ticker'], '005930')
 
-    @patch.object(c.stock, 'get_market_ohlcv_by_date')
+    @patch.object(c.requests, 'get')
     def test_daily_quote_uses_latest_allowed_date(self, fetch):
-        day = date(2026, 11, 30)
-        fetch.return_value = pd.DataFrame({'종가': [100000, 110000, 120000], '등락률': [0, 10, 9]}, index=pd.to_datetime(['2026-11-27', '2026-11-30', '2026-12-01']))
-        self.assertEqual(c.get_daily_quote('005930', day), {'current_price': 110000, 'change_rate': 10.0, 'price_date': '2026-11-30', 'price_source': 'pykrx_daily', 'price_status': 'success'})
+        day = date.today() - timedelta(days=1)
+        def row(day, price, amount, rate):
+            return {'localTradedAt': day.isoformat(), 'closePrice': str(price),
+                    'compareToPreviousClosePrice': str(amount), 'fluctuationsRatio': str(rate),
+                    'compareToPreviousPrice': {'code': '2', 'name': 'RISING'}}
+        fetch.return_value.json.return_value = [
+            row(day + timedelta(days=1), 120000, 10000, 9.09),
+            row(day - timedelta(days=1), 100000, 1000, 1.01),
+            row(day, 110000, 10000, 10),
+        ]
+        self.assertEqual(c.get_daily_quote('005930', day), {
+            'current_price': 110000, 'change_rate': 10.0,
+            'price_date': day.isoformat(), 'price_source': 'npay_daily',
+            'price_status': 'success', 'reference_price': 100000,
+            'change_amount': 10000, 'price_direction': 'RISING',
+        })
+        fetch.return_value.raise_for_status.assert_called_once()
+        self.assertEqual(fetch.call_args.kwargs['timeout'], 10)
 
     @patch.object(c, 'collect_rising_stocks', return_value=discovery())
     @patch.object(c, 'get_daily_quote', side_effect=RuntimeError('offline'))

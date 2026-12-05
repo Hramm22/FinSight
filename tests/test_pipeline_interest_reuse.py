@@ -8,16 +8,29 @@ from app.api import briefing as api
 from app.graph import briefing_graph as g
 from app.services import briefing_service as service
 from test_interest_integration import candidate, collection
+from datetime import date
+from app.utils.market_collection import collection_error
+from test_news_collection import empty_news, news_fixture
+
+
+def empty_market():
+    return {"market_data": [], "market_collection": {
+        "status": "no_data", "error": collection_error("no_data", 0, 0),
+        "as_of_date": date.today().isoformat(), "price_date": None,
+        "requested_tickers": [], "requested_count": 0, "success_count": 0,
+        "failed_count": 0, "failures": [],
+    }}
 
 
 class PipelineInterestReuseTests(unittest.TestCase):
     def test_service_preserves_collection_and_uses_candidates(self):
-        news = [{"title": "Test news"}]
+        news_result = news_fixture()
+        news = news_result["news_data"]
         initial = collection([candidate()], "partial", "offline")
         original = deepcopy(initial)
-        with patch.object(service, "get_all_news", return_value=news), patch.object(
+        with patch.object(service, "collect_news", return_value=news_result), patch.object(
             service, "collect_market_interest", return_value=initial
-        ) as collect, patch.object(service, "get_watchlist_summaries", return_value=[]) as market:
+        ) as collect, patch.object(service, "collect_market_summaries", return_value=empty_market()) as market:
             result = service.create_briefing_data()
         collect.assert_called_once_with(news_data=news)
         self.assertEqual(result["prefetched_interest"], original)
@@ -25,9 +38,9 @@ class PipelineInterestReuseTests(unittest.TestCase):
         self.assertEqual(market.call_args.kwargs["extra_tickers"], {"005930": "Samsung005930"})
 
     def test_service_exception_preserved_for_graph_retry(self):
-        with patch.object(service, "get_all_news", return_value=[]), patch.object(
+        with patch.object(service, "collect_news", return_value=empty_news()), patch.object(
             service, "collect_market_interest", side_effect=RuntimeError("offline")
-        ), patch.object(service, "get_watchlist_summaries", return_value=[]) as market:
+        ), patch.object(service, "collect_market_summaries", return_value=empty_market()) as market:
             result = service.create_briefing_data()
         self.assertEqual(result["prefetched_interest"]["status"], "error")
         self.assertEqual(result["prefetched_interest"]["candidates"], [])

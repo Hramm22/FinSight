@@ -1,4 +1,8 @@
+from copy import deepcopy
+
 from langgraph.graph import END, StateGraph
+from app.utils.news_collection import validate_news_collection
+from app.utils.cross_collection import cross_collection_required, validate_cross_collection
 
 from app.agents.decision_agent import make_decision, revalidate_trade_proposal
 from app.agents.interest_agent import ERROR_NOTICE, analyze_interest_with_status
@@ -10,7 +14,13 @@ from app.collectors.market_interest_collector import collect_market_interest
 
 
 class DecisionGraphState(GraphState, total=False):
+    require_cross_collection: bool
+    interest_collection: dict | None
+    cross_collection: dict
     prefetched_interest: dict | None
+    market_collection: dict
+    news_collection: dict
+    macro_news_collection: dict | None
     sector_data: dict | None
     interest_data: dict | None
     decision: dict
@@ -23,10 +33,31 @@ def route_from_supervisor(state):
 
 
 def macro_node(state):
-    result = analyze_macro_with_status(
-        state.get("news_data", []),
-        feedback=state.get("quality_feedback", {}).get("macro", ""),
-    )
+    news = state.get("news_data", [])
+    feedback = state.get("quality_feedback", {}).get("macro", "")
+    checked = {}
+    if "news_collection" not in state and "macro_news_collection" not in state:
+        result = analyze_macro_with_status(news, feedback=feedback)
+    else:
+        metadata = state.get("news_collection")
+        try:
+            collection_status = validate_news_collection(news, metadata)
+        except (ValueError, TypeError, KeyError, OverflowError):
+            result = {"status": "error", "error": "뉴스 수집 정보 검증 실패", "analysis": "[Macro Agent 분석 실패] 뉴스 수집 정보를 검증할 수 없습니다."}
+            checked = {"macro_news_collection": None}
+        else:
+            checked = {"macro_news_collection": deepcopy(metadata)}
+            if collection_status in ("error", "no_data"):
+                result = {"status": collection_status, "error": metadata["error"], "analysis": f"[Macro Agent 뉴스 수집 제한] {metadata['error']}"}
+            else:
+                result = analyze_macro_with_status(news, feedback=feedback)
+                if collection_status == "partial":
+                    result = {
+                        **result,
+                        "status": "partial" if result["status"] == "success" else result["status"],
+                        "error": "; ".join(filter(None, (metadata["error"], result["error"]))),
+                        "analysis": f"[Macro Agent 부분 분석] {metadata['error']}\n" + result["analysis"],
+                    }
     statuses = dict(state.get("agent_status", {}))
     errors = dict(state.get("agent_errors", {}))
     statuses["macro"] = result["status"]
@@ -35,11 +66,15 @@ def macro_node(state):
         "macro_analysis": result["analysis"],
         "agent_status": statuses,
         "agent_errors": errors,
+        **checked,
     }
 
 
 def sector_node(state):
-    result = analyze_sector_with_status(state.get("market_data", []))
+    if "market_collection" in state:
+        result = analyze_sector_with_status(state.get("market_data", []), collection=state["market_collection"])
+    else:
+        result = analyze_sector_with_status(state.get("market_data", []))
     statuses = dict(state.get("agent_status", {}))
     errors = dict(state.get("agent_errors", {}))
     statuses["sector"] = result["status"]
@@ -53,6 +88,7 @@ def sector_node(state):
 
 
 def interest_node(state):
+    final_collection = None
     statuses = dict(state.get("agent_status", {}))
     errors = dict(state.get("agent_errors", {}))
     try:
@@ -62,6 +98,7 @@ def interest_node(state):
             collection = prefetched
         else:
             collection = collect_market_interest(state.get("news_data", []))
+        final_collection = deepcopy(collection)
         result = analyze_interest_with_status(
             collection["candidates"],
             collection_status=collection["status"],
@@ -85,6 +122,7 @@ def interest_node(state):
         elif status == "error":
             data = None
     except Exception as exc:
+        final_collection = None
         status = "error"
         analysis = ERROR_NOTICE
         error = f"Interest 연동 실패: {type(exc).__name__}"
@@ -94,6 +132,7 @@ def interest_node(state):
     errors["interest"] = error
     return {
         "prefetched_interest": None,
+        **({"interest_collection": final_collection} if cross_collection_required(state) else {}),
         "interest_candidates": candidates,
         "interest_analysis": analysis,
         "interest_data": data,
@@ -103,7 +142,8 @@ def interest_node(state):
 
 
 def decision_node(state):
-    return {"decision": make_decision(state)}
+    checked = {"cross_collection": validate_cross_collection(state)} if cross_collection_required(state) else {}
+    return {"decision": make_decision(state), **checked}
 
 
 def route_from_decision(state):
@@ -154,16 +194,29 @@ def proposal_node(state):
 
 
 def summary_node(state):
-    return {
-        "final_summary": create_final_summary(
-            state.get("macro_analysis", ""),
-            state.get("sector_analysis", ""),
-            state.get("interest_analysis", ""),
-            decision=state.get("decision"),
-            research_result=state.get("research_result"),
-            trade_proposal=state.get("trade_proposal"),
-        )
-    }
+    summary = create_final_summary(
+        state.get("macro_analysis", ""),
+        state.get("sector_analysis", ""),
+        state.get("interest_analysis", ""),
+        decision=state.get("decision"),
+        research_result=state.get("research_result"),
+        trade_proposal=state.get("trade_proposal"),
+    )
+    if "news_collection" in state or "macro_news_collection" in state:
+        try:
+            metadata = state["news_collection"]
+            status = validate_news_collection(state.get("news_data"), metadata)
+            warning = metadata["error"] if status != "success" else ""
+        except (ValueError, TypeError, KeyError, OverflowError):
+            warning = "뉴스 수집 정보 검증 실패"
+        if warning:
+            summary = f"[뉴스 수집 제한] {warning}\n\n" + summary
+    if cross_collection_required(state):
+        check = validate_cross_collection(state)
+        if check["status"] != "success":
+            summary = "[통합 수집 제한] " + "; ".join(check["issues"]) + "\n\n" + summary
+        return {"final_summary": summary, "cross_collection": check}
+    return {"final_summary": summary}
 
 
 graph = StateGraph(DecisionGraphState)

@@ -1,7 +1,11 @@
-
 from datetime import date, datetime, timedelta
 
 from pykrx import stock
+
+from app.utils.market_collection import (
+    collection_error, collection_status, valid_name, valid_ticker,
+    validate_market_collection, validate_market_row,
+)
 
 from app.utils.momentum import (
     is_valid_number,
@@ -164,6 +168,9 @@ def get_stock_summary(
         )
 
     frame = frame.sort_index()
+    eligible = frame.loc[frame.index.date <= requested_date]
+    if eligible.index.normalize().has_duplicates:
+        raise ValueError(f"{ticker}: 중복 거래일 데이터")
 
     actual_date, current_price = (
         _get_close_on_or_before(
@@ -245,6 +252,66 @@ def get_stock_summary(
     }
 
 
+def _collect_raw_summaries(watchlist, requested_date):
+    summaries = []
+    failures = []
+    for ticker, name in watchlist.items():
+        try:
+            summary = get_stock_summary(ticker=ticker, as_of_date=requested_date)
+            summaries.append((ticker, summary))
+        except Exception as error:
+            failures.append({"ticker": ticker, "name": name,
+                             "code": "collection_error", "reason": type(error).__name__})
+            print(f"[WARNING] {name}({ticker}) 시장 데이터 조회 실패: {error}")
+    return summaries, failures
+
+
+def collect_market_summaries(
+    news_data: list[dict] | None = None,
+    extra_tickers: dict[str, str] | None = None,
+    max_count: int = 10,
+    as_of_date: str | date | None = None,
+) -> dict:
+    requested_date = parse_as_of_date(as_of_date)
+    watchlist = build_dynamic_watchlist(news_data=news_data, extra_tickers=extra_tickers, max_count=max_count)
+    if not isinstance(watchlist, dict) or any(not valid_ticker(t) or not valid_name(n) for t, n in watchlist.items()):
+        raise ValueError("시장 조회 대상 형식 오류")
+    raw, failures = _collect_raw_summaries(watchlist, requested_date)
+    valid = []
+    for ticker, row in raw:
+        try:
+            actual_date = validate_market_row(row, ticker, requested_date)
+            valid.append((ticker, row, actual_date))
+        except (ValueError, TypeError, OverflowError) as error:
+            failures.append({"ticker": ticker, "name": watchlist[ticker],
+                             "code": "invalid_summary", "reason": str(error) or type(error).__name__})
+    reference_date = max((day for _, _, day in valid), default=None)
+    summaries = []
+    for ticker, row, day in valid:
+        if day == reference_date:
+            summaries.append(row)
+        else:
+            failures.append({"ticker": ticker, "name": watchlist[ticker], "code": "date_mismatch",
+                             "reason": f"거래일 불일치: {day.isoformat()} (수집 기준 {reference_date.isoformat()})"})
+    order = {ticker: index for index, ticker in enumerate(watchlist)}
+    failures.sort(key=lambda failure: order[failure["ticker"]])
+    status = collection_status(len(watchlist), len(summaries))
+    metadata = {
+        "status": status,
+        "error": collection_error(status, len(watchlist), len(summaries)),
+        "as_of_date": requested_date.isoformat(),
+        "price_date": reference_date.isoformat() if reference_date is not None else None,
+        "requested_tickers": list(watchlist),
+        "requested_count": len(watchlist),
+        "success_count": len(summaries),
+        "failed_count": len(failures),
+        "failures": failures,
+    }
+    validate_market_collection(summaries, metadata)
+    print(f"[Market Collector] 기준일: {requested_date.isoformat()} / 상태: {status} / 성공: {len(summaries)}개 / 실패: {len(failures)}개")
+    return {"market_data": summaries, "market_collection": metadata}
+
+
 def get_watchlist_summaries(
     news_data: list[dict] | None = None,
     extra_tickers: dict[str, str] | None = None,
@@ -252,45 +319,12 @@ def get_watchlist_summaries(
     as_of_date: str | date | None = None,
 ) -> list[dict]:
     requested_date = parse_as_of_date(as_of_date)
-
-    watchlist = build_dynamic_watchlist(
-        news_data=news_data,
-        extra_tickers=extra_tickers,
-        max_count=max_count,
-    )
-
-    summaries = []
-    failed_tickers = []
-
-    for ticker, name in watchlist.items():
-        try:
-            summary = get_stock_summary(
-                ticker=ticker,
-                as_of_date=requested_date,
-            )
-
-            summaries.append(summary)
-
-        except Exception as error:
-            failed_tickers.append(ticker)
-
-            print(
-                f"[WARNING] {name}({ticker}) "
-                f"시장 데이터 조회 실패: {error}"
-            )
-
+    watchlist = build_dynamic_watchlist(news_data=news_data, extra_tickers=extra_tickers, max_count=max_count)
+    raw, failures = _collect_raw_summaries(watchlist, requested_date)
+    summaries = [row for _, row in raw]
     if not summaries:
-        raise RuntimeError(
-            "시장 데이터 수집에 실패했습니다. "
-            f"조회 대상: {len(watchlist)}개, "
-            f"실패 종목: {', '.join(failed_tickers)}"
-        )
-
-    print(
-        f"[Market Collector] "
-        f"기준일: {requested_date.isoformat()} / "
-        f"성공: {len(summaries)}개 / "
-        f"실패: {len(failed_tickers)}개"
-    )
-
+        raise RuntimeError("시장 데이터 수집에 실패했습니다. "
+                           f"조회 대상: {len(watchlist)}개, "
+                           f"실패 종목: {', '.join(item['ticker'] for item in failures)}")
+    print(f"[Market Collector] 기준일: {requested_date.isoformat()} / 성공: {len(summaries)}개 / 실패: {len(failures)}개")
     return summaries

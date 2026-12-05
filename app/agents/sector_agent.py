@@ -1,7 +1,9 @@
-
 import logging
 import re
 from collections import Counter
+from copy import deepcopy
+
+from app.utils.market_collection import validate_market_collection
 
 from app.utils.momentum import (
     TREND_ORDER,
@@ -15,6 +17,7 @@ from app.utils.momentum import (
 logger = logging.getLogger(__name__)
 
 TICKER_PATTERN = re.compile(r"[0-9]{6}")
+_NO_COLLECTION = object()
 
 TITLE_MAP = {
     "강세": "강세 흐름",
@@ -246,8 +249,14 @@ def format_sector_report(
 
 def analyze_sector_with_status(
     market_data: list[dict],
+    *,
+    collection=_NO_COLLECTION,
 ) -> dict:
     try:
+        if collection is not _NO_COLLECTION:
+            collection_state = validate_market_collection(market_data, collection)
+        else:
+            collection_state = None
         sector_data = build_sector_json(
             market_data
         )
@@ -284,6 +293,27 @@ def analyze_sector_with_status(
             status = "success"
             error = ""
 
+        if collection_state is not None:
+            sector_data["collection"] = deepcopy(collection)
+            if collection_state != "success":
+                if collection_state == "error" or status == "error":
+                    status = "error"
+                elif collection_state == "no_data":
+                    status = "no_data"
+                else:
+                    status = "partial"
+                collection_notice = collection["error"]
+                error = collection_notice + (f" / {error}" if error else "")
+                failed = ", ".join(item["ticker"] for item in collection["failures"])
+                analysis = f"[Sector Agent 수집 상태: {status}] {collection_notice}"
+                if failed:
+                    analysis += f"\n수집·검증 실패 종목: {failed}"
+                if valid_count:
+                    analysis += "\n" + format_sector_report(sector_data)
+                elif status == "error":
+                    analysis += "\n" + ERROR_NOTICE
+                else:
+                    analysis += "\n" + NO_DATA_NOTICE
         if rejected_count:
             logger.warning(
                 "Sector validation: input=%d valid=%d rejected=%d",

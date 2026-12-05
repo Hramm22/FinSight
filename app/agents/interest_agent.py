@@ -5,6 +5,7 @@ from datetime import date
 
 from app.utils.interest_score import analyze_interest_score, validate_change_rate
 from app.utils.momentum import is_valid_number
+from app.utils.daily_quote import PRICE_SOURCES, QUOTE_FIELDS, validate_npay_quote
 
 logger = logging.getLogger(__name__)
 NO_DATA_NOTICE = "[Interest Agent 데이터 부족] 확인된 관심 후보 종목은 없습니다."
@@ -54,14 +55,24 @@ def validate_candidate(candidate: dict) -> dict:
         raise ValueError("뉴스 근거 중복 또는 개수 불일치")
     rate = calculated["change_rate"]
     price, price_date, source = (candidate.get(k) for k in ("current_price", "price_date", "price_source"))
+    quote_evidence = {}
     if rate is None:
+        if any(key in candidate for key in QUOTE_FIELDS):
+            raise ValueError("미확인 시세에 계산 근거가 존재합니다.")
         if any(value is not None for value in (price, price_date, source)) or candidate.get("price_status") != "unavailable":
             raise ValueError("미확인 시세 상태 불일치")
     else:
         if not is_valid_number(price) or price <= 0 or int(price) != price:
             raise ValueError("유효하지 않은 주가")
-        if source != "pykrx_daily" or candidate.get("price_status") != "success":
+        if source not in PRICE_SOURCES or candidate.get("price_status") != "success":
             raise ValueError("시세 출처 또는 상태 불일치")
+        if source == "npay_daily":
+            quote_evidence = validate_npay_quote(
+                int(price), rate, candidate.get("reference_price"),
+                candidate.get("change_amount"), candidate.get("price_direction"),
+            )
+        elif any(key in candidate for key in QUOTE_FIELDS):
+            raise ValueError("기존 시세 출처에 신규 계산 근거가 존재합니다.")
         if not isinstance(price_date, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", price_date):
             raise ValueError("거래일 형식 오류")
         age = (date.today() - date.fromisoformat(price_date)).days
@@ -72,7 +83,7 @@ def validate_candidate(candidate: dict) -> dict:
     return {"ticker": ticker, "name": name.strip(), "market": candidate["market"],
             "current_price": None if price is None else int(price), "price_date": price_date,
             "price_source": source, "price_status": candidate["price_status"],
-            **calculated, "news_evidence": list(evidence),
+            **calculated, **quote_evidence, "news_evidence": list(evidence),
             "reason": "뉴스 언급 기반" if evidence else "상승률 상위"}
 
 
@@ -98,6 +109,9 @@ def build_interest_json(candidates: list[dict]) -> dict:
         except (ValueError, TypeError, OverflowError) as error:
             rejected.append({"index": index, "ticker": ticker if valid_ticker(ticker) else "", "reason": str(error)})
     dates = {row["price_date"] for row in valid if row["price_date"] is not None}
+    sources = {row["price_source"] for row in valid if row["price_source"] is not None}
+    if len(sources) > 1:
+        raise ValueError("후보 간 시세 출처 불일치")
     if len(dates) > 1:
         raise ValueError("후보 간 거래일 불일치")
     valid.sort(key=lambda row: (-row["interest_score"], row["ticker"]))
