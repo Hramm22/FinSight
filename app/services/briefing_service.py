@@ -1,13 +1,16 @@
 import json
+import logging
 
 from app.collectors.market_collector import get_watchlist_summaries
-from app.collectors.market_interest_collector import get_market_interest_candidates
+from app.collectors.market_interest_collector import collect_market_interest
 from app.collectors.news_collector import get_all_news
 from app.db.database import Base, SessionLocal, engine
 from app.db.models import Briefing
 from app.graph.briefing_graph import briefing_graph
 from app.services.email_service import send_briefing_email
 
+
+logger = logging.getLogger(__name__)
 
 Base.metadata.create_all(bind=engine)
 
@@ -19,10 +22,12 @@ def build_extra_tickers_from_interest_candidates(
     extra_tickers = {}
 
     for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
         ticker = candidate.get("ticker")
         name = candidate.get("name")
 
-        if ticker is None or name is None:
+        if not isinstance(ticker, str) or not isinstance(name, str):
             continue
 
         extra_tickers[ticker] = name
@@ -36,8 +41,28 @@ def build_extra_tickers_from_interest_candidates(
 def create_briefing_data() -> dict:
     news_data = get_all_news()
 
-    interest_candidates = get_market_interest_candidates(
-        news_data=news_data,
+    try:
+        interest_collection = collect_market_interest(news_data=news_data)
+        if not isinstance(interest_collection, dict):
+            raise ValueError("Interest 수집 결과 형식 오류")
+        if not isinstance(interest_collection.get("candidates"), list):
+            raise ValueError("Interest 후보 목록 형식 오류")
+        if interest_collection.get("status") not in ("success", "partial", "no_data", "error"):
+            raise ValueError("Interest 수집 상태 오류")
+        if not isinstance(interest_collection.get("error"), str):
+            raise ValueError("Interest 수집 오류 정보 형식 오류")
+    except Exception as exc:
+        logger.exception("초기 Interest 수집 실패")
+        interest_collection = {
+            "candidates": [],
+            "status": "error",
+            "error": f"초기 Interest 수집 실패: {type(exc).__name__}",
+        }
+
+    interest_candidates = (
+        interest_collection["candidates"]
+        if interest_collection["status"] in ("success", "partial")
+        else []
     )
 
     extra_tickers = build_extra_tickers_from_interest_candidates(
@@ -54,6 +79,7 @@ def create_briefing_data() -> dict:
     return {
         "market_data": market_data,
         "news_data": news_data,
+        "prefetched_interest": interest_collection,
     }
 
 
@@ -190,6 +216,7 @@ if __name__ == "__main__":
         {
             "news_data": briefing_data["news_data"],
             "market_data": briefing_data["market_data"],
+            "prefetched_interest": briefing_data["prefetched_interest"],
         }
     )
 

@@ -56,6 +56,7 @@ def generate_briefing_result() -> dict:
         {
             "news_data": briefing_data["news_data"],
             "market_data": briefing_data["market_data"],
+            "prefetched_interest": briefing_data.get("prefetched_interest"),
         }
     )
 

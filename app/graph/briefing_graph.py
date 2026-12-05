@@ -10,6 +10,7 @@ from app.collectors.market_interest_collector import collect_market_interest
 
 
 class DecisionGraphState(GraphState, total=False):
+    prefetched_interest: dict | None
     sector_data: dict | None
     interest_data: dict | None
     decision: dict
@@ -55,7 +56,12 @@ def interest_node(state):
     statuses = dict(state.get("agent_status", {}))
     errors = dict(state.get("agent_errors", {}))
     try:
-        collection = collect_market_interest(state.get("news_data", []))
+        prefetched = state.get("prefetched_interest")
+        attempt = state.get("agent_attempts", {}).get("interest", 1)
+        if prefetched is not None and attempt <= 1:
+            collection = prefetched
+        else:
+            collection = collect_market_interest(state.get("news_data", []))
         result = analyze_interest_with_status(
             collection["candidates"],
             collection_status=collection["status"],
@@ -87,6 +93,7 @@ def interest_node(state):
     statuses["interest"] = status
     errors["interest"] = error
     return {
+        "prefetched_interest": None,
         "interest_candidates": candidates,
         "interest_analysis": analysis,
         "interest_data": data,
