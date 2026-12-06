@@ -25,7 +25,8 @@ MAX_FLOWS = 3
 MAX_EVIDENCE = 4
 
 MACRO_POLICY = GeminiPolicy(
-    timeout_ms=45000,
+    timeout_ms=20000,
+    total_budget_ms=30000,
     max_retries=1,
     retry_delay_seconds=1.0,
 )

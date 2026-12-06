@@ -121,9 +121,9 @@ class InterestIntegrationTests(unittest.TestCase):
 
     def run_graph(self, responses):
         def summary(macro, sector, interest, **kwargs):
-            return format_final_briefing(macro, sector, interest, 'Test summary', **kwargs)
+            return {"final_summary": format_final_briefing(macro, sector, interest, 'Test summary', **kwargs), "summary_status": "success", "summary_error": "", "summary_error_status": None, "summary_elapsed_seconds": 0.0, "summary_model": "fixture"}
         market = [{'ticker': '005930', 'name': 'Samsung', 'current_price': 100000, 'month_return': 10.0, 'three_month_return': 20.0, 'year_return': 50.0}]
-        with patch.object(g, 'collect_market_interest', side_effect=responses) as collector, patch.object(g, 'analyze_macro_with_status', return_value={'analysis': 'Macro', 'status': 'success', 'error': ''}), patch.object(s, 'call_supervisor_llm', return_value={'next_agent': 'summary', 'reason': 'done'}), patch.object(d, 'call_decision_llm', return_value=json.dumps({'action': 'HOLD', 'reason': 'fixture', 'ticker': '', 'side': '', 'evidence': []})) as llm, patch.object(g, 'create_final_summary', side_effect=summary):
+        with patch.object(g, 'collect_market_interest', side_effect=responses) as collector, patch.object(g, 'analyze_macro_with_status', return_value={'analysis': 'Macro', 'status': 'success', 'error': ''}), patch.object(s, 'call_supervisor_llm', return_value={'next_agent': 'summary', 'reason': 'done'}), patch.object(d, 'call_decision_llm', return_value=json.dumps({'action': 'HOLD', 'reason': 'fixture', 'ticker': '', 'side': '', 'evidence': []})) as llm, patch.object(g, 'create_final_summary_with_status', side_effect=summary):
             result = g.briefing_graph.invoke({'news_data': [], 'market_data': market}, config={'recursion_limit': 20})
         return result, collector.call_count, llm.call_count
 

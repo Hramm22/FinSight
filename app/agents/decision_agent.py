@@ -25,7 +25,8 @@ DECISION_MODEL = os.getenv(
 )
 
 DECISION_POLICY = GeminiPolicy(
-    timeout_ms=45000,
+    timeout_ms=15000,
+    total_budget_ms=20000,
     max_retries=1,
     retry_delay_seconds=1.0,
 )

@@ -8,12 +8,17 @@ from app.agents.decision_agent import make_decision, revalidate_trade_proposal
 from app.agents.interest_agent import ERROR_NOTICE, analyze_interest_with_status
 from app.agents.macro_agent import analyze_macro_with_status
 from app.agents.sector_agent import analyze_sector_with_status
-from app.agents.summary_agent import create_final_summary
+from app.agents.summary_agent import create_final_summary_with_status
 from app.agents.supervisor_agent import GraphState, supervisor_node
 from app.collectors.market_interest_collector import collect_market_interest
 
 
 class DecisionGraphState(GraphState, total=False):
+    summary_status: str
+    summary_error: str
+    summary_error_status: int | None
+    summary_elapsed_seconds: float
+    summary_model: str
     require_cross_collection: bool
     interest_collection: dict | None
     cross_collection: dict
@@ -194,7 +199,7 @@ def proposal_node(state):
 
 
 def summary_node(state):
-    summary = create_final_summary(
+    result = create_final_summary_with_status(
         state.get("macro_analysis", ""),
         state.get("sector_analysis", ""),
         state.get("interest_analysis", ""),
@@ -202,6 +207,7 @@ def summary_node(state):
         research_result=state.get("research_result"),
         trade_proposal=state.get("trade_proposal"),
     )
+    summary = result["final_summary"]
     if "news_collection" in state or "macro_news_collection" in state:
         try:
             metadata = state["news_collection"]
@@ -215,8 +221,8 @@ def summary_node(state):
         check = validate_cross_collection(state)
         if check["status"] != "success":
             summary = "[통합 수집 제한] " + "; ".join(check["issues"]) + "\n\n" + summary
-        return {"final_summary": summary, "cross_collection": check}
-    return {"final_summary": summary}
+        return {**result, "final_summary": summary, "cross_collection": check}
+    return {**result, "final_summary": summary}
 
 
 graph = StateGraph(DecisionGraphState)

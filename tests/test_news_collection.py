@@ -221,7 +221,7 @@ class NewsCollectionTests(unittest.TestCase):
         market.assert_not_called()
 
     def test_summary_preserves_collection_warning(self):
-        with patch.object(g, "create_final_summary", return_value="summary"):
+        with patch.object(g, "create_final_summary_with_status", return_value={"final_summary": "summary", "summary_status": "success", "summary_error": "", "summary_error_status": None, "summary_elapsed_seconds": 0.0, "summary_model": "fixture"}):
             result = g.summary_node(news_fixture(partial=True))
             self.assertIn("뉴스 수집 제한", result["final_summary"])
             self.assertTrue(result["final_summary"].endswith("summary"))

@@ -1,4 +1,3 @@
-
 import json
 import unittest
 
@@ -127,7 +126,7 @@ def format_mocked_summary(
     research_result=None,
     trade_proposal=None,
 ):
-    return format_final_briefing(
+    briefing = format_final_briefing(
         macro_analysis=macro_analysis,
         sector_analysis=sector_analysis,
         interest_analysis=interest_analysis,
@@ -136,6 +135,7 @@ def format_mocked_summary(
         research_result=research_result,
         trade_proposal=trade_proposal,
     )
+    return {"final_summary": briefing, "summary_status": "success", "summary_error": "", "summary_error_status": None, "summary_elapsed_seconds": 0.0, "summary_model": "fixture"}
 
 
 class SectorIntegrationTests(unittest.TestCase):
@@ -186,7 +186,7 @@ class SectorIntegrationTests(unittest.TestCase):
             "app.agents.decision_agent.call_decision_llm",
             return_value=HOLD_RESPONSE,
         ) as mocked_decision, patch(
-            "app.graph.briefing_graph.create_final_summary",
+            "app.graph.briefing_graph.create_final_summary_with_status",
             side_effect=format_mocked_summary,
         ):
             result = briefing_graph.invoke(

@@ -1,5 +1,7 @@
-
 import os
+import logging
+import time
+from typing import TypedDict, Literal
 
 from dotenv import load_dotenv
 from google.genai import types
@@ -13,6 +15,8 @@ from app.utils.gemini_client import (
 
 load_dotenv()
 
+logger = logging.getLogger(__name__)
+
 GEMINI_MODEL = os.getenv(
     "SUMMARY_GEMINI_MODEL",
     os.getenv("GEMINI_MODEL", "gemini-3.5-flash"),
@@ -22,7 +26,8 @@ MAX_OUTPUT_TOKENS = 4096
 MAX_SUMMARY_LENGTH = 220
 
 SUMMARY_POLICY = GeminiPolicy(
-    timeout_ms=90000,
+    timeout_ms=20000,
+    total_budget_ms=25000,
     max_retries=1,
     retry_delay_seconds=1.0,
 )
@@ -42,6 +47,9 @@ def get_finish_reason(response) -> str:
         raise RuntimeError(
             "Gemini 응답에 생성 결과가 없습니다."
         )
+
+    if len(candidates) != 1:
+        raise RuntimeError("Summary 응답 후보 개수가 유효하지 않습니다.")
 
     reason = getattr(
         candidates[0],
@@ -80,12 +88,14 @@ def call_gemini(prompt: str) -> str:
             f"종료 사유: {finish_reason}"
         )
 
-    result = (response.text or "").strip()
+    text = getattr(response, "text", None)
 
-    if not result:
+    if not isinstance(text, str) or not text.strip():
         raise RuntimeError(
             "Gemini가 응답 내용을 반환하지 않았습니다."
         )
+
+    result = text.strip()
 
     if len(result) > MAX_SUMMARY_LENGTH:
         raise ValueError(
@@ -140,14 +150,27 @@ def create_ai_commentary(
     return call_gemini(prompt)
 
 
-def create_final_summary(
+class SummaryResult(TypedDict):
+    final_summary: str
+    summary_status: Literal["success", "fallback"]
+    summary_error: str
+    summary_error_status: int | None
+    summary_elapsed_seconds: float
+    summary_model: str
+
+
+def create_final_summary_with_status(
     macro_analysis: str,
     sector_analysis: str,
     interest_analysis: str,
     decision: dict | None = None,
     research_result: dict | None = None,
     trade_proposal: dict | None = None,
-) -> str:
+) -> SummaryResult:
+    started = time.perf_counter()
+    summary_status: Literal["success", "fallback"] = "success"
+    summary_error = ""
+    summary_error_status = None
 
     try:
         ai_summary = create_ai_commentary(
@@ -155,21 +178,18 @@ def create_final_summary(
             sector_analysis,
             interest_analysis,
         )
-
     except Exception as error:
-
-        status = get_error_status(error)
-
-        print(
-            "[WARNING] Summary Agent 요약 실패, "
-            "대체 안내 사용: "
-            f"{type(error).__name__} "
-            f"(status={status})"
+        summary_status = "fallback"
+        summary_error = type(error).__name__
+        summary_error_status = get_error_status(error)
+        logger.warning(
+            "Summary Agent 요약 실패, 대체 안내 사용: %s (status=%s)",
+            summary_error,
+            summary_error_status,
         )
-
         ai_summary = FALLBACK_SUMMARY
 
-    return format_final_briefing(
+    final_summary = format_final_briefing(
         macro_analysis=macro_analysis,
         sector_analysis=sector_analysis,
         interest_analysis=interest_analysis,
@@ -178,3 +198,37 @@ def create_final_summary(
         research_result=research_result,
         trade_proposal=trade_proposal,
     )
+    if not isinstance(final_summary, str) or not final_summary.strip():
+        raise ValueError("최종 브리핑이 유효한 문자열이 아닙니다.")
+
+    elapsed = round(time.perf_counter() - started, 4)
+    logger.info(
+        "[SUMMARY] status=%s model=%s elapsed=%.4fs error=%s error_status=%s",
+        summary_status, GEMINI_MODEL, elapsed, summary_error, summary_error_status,
+    )
+    return {
+        "final_summary": final_summary,
+        "summary_status": summary_status,
+        "summary_error": summary_error,
+        "summary_error_status": summary_error_status,
+        "summary_elapsed_seconds": elapsed,
+        "summary_model": GEMINI_MODEL,
+    }
+
+
+def create_final_summary(
+    macro_analysis: str,
+    sector_analysis: str,
+    interest_analysis: str,
+    decision: dict | None = None,
+    research_result: dict | None = None,
+    trade_proposal: dict | None = None,
+) -> str:
+    return create_final_summary_with_status(
+        macro_analysis=macro_analysis,
+        sector_analysis=sector_analysis,
+        interest_analysis=interest_analysis,
+        decision=decision,
+        research_result=research_result,
+        trade_proposal=trade_proposal,
+    )["final_summary"]

@@ -111,7 +111,7 @@ class CrossCollectionTests(unittest.TestCase):
     def test_summary_warning(self):
         state = ready()
         del state["interest_collection"]
-        with patch.object(g, "create_final_summary", return_value="fixture"):
+        with patch.object(g, "create_final_summary_with_status", return_value={"final_summary": "fixture", "summary_status": "success", "summary_error": "", "summary_error_status": None, "summary_elapsed_seconds": 0.0, "summary_model": "fixture"}):
             result = g.summary_node(state)
         self.assertIn("[통합 수집 제한]", result["final_summary"])
         self.assertEqual(result["cross_collection"]["status"], "error")

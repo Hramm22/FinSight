@@ -1,4 +1,3 @@
-
 import unittest
 from unittest.mock import patch
 from datetime import date
@@ -203,8 +202,8 @@ class UpgradeTests(unittest.TestCase):
             "app.graph.briefing_graph.collect_market_interest",
             return_value=make_interest_collection(),
         ), patch(
-            "app.graph.briefing_graph.create_final_summary",
-            return_value="완료",
+            "app.graph.briefing_graph.create_final_summary_with_status",
+            return_value={"final_summary": "완료", "summary_status": "success", "summary_error": "", "summary_error_status": None, "summary_elapsed_seconds": 0.0, "summary_model": "fixture"},
         ), patch(
             "app.agents.supervisor_agent.call_supervisor_llm",
             side_effect=choose,

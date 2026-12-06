@@ -64,7 +64,7 @@ class PipelineInterestReuseTests(unittest.TestCase):
             g, "analyze_macro_with_status", return_value={"analysis": "Macro", "status": "success", "error": ""}
         ), patch.object(s, "call_supervisor_llm", side_effect=review or [{"next_agent": "summary", "reason": "done"}]), patch.object(
             d, "call_decision_llm", return_value=json.dumps({"action": "HOLD", "reason": "fixture", "ticker": "", "side": "", "evidence": []})
-        ) as decision, patch.object(g, "create_final_summary", return_value="done"):
+        ) as decision, patch.object(g, "create_final_summary_with_status", return_value={"final_summary": "done", "summary_status": "success", "summary_error": "", "summary_error_status": None, "summary_elapsed_seconds": 0.0, "summary_model": "fixture"}):
             result = g.briefing_graph.invoke(state, config={"recursion_limit": 20})
         self.assertEqual(state, original)
         self.assertIsNone(result["prefetched_interest"])

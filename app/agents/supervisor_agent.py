@@ -6,6 +6,7 @@ from dotenv import load_dotenv
 from google.genai import types
 
 from app.utils.gemini_client import GeminiPolicy, generate_content
+from app.utils.news_collection import validate_news_collection
 
 load_dotenv()
 
@@ -20,7 +21,8 @@ SUPERVISOR_MODEL = os.getenv(
     "FINSIGHT_SUPERVISOR_MODEL", "gemini-3.1-flash-lite"
 )
 SUPERVISOR_POLICY = GeminiPolicy(
-    timeout_ms=15000,
+    timeout_ms=10000,
+    total_budget_ms=15000,
     max_retries=1,
     retry_delay_seconds=1.0,
 )
@@ -45,18 +47,37 @@ class GraphState(TypedDict, total=False):
     supervisor_llm_disabled: bool
 
 
+def macro_retry_allowed(state: GraphState) -> bool:
+    if state.get("agent_status", {}).get("macro") in ("partial", "no_data"):
+        return False
+    if ("news_collection" in state or "macro_news_collection" in state
+            or state.get("require_cross_collection") is True):
+        try:
+            metadata = state["news_collection"]
+            return (
+                validate_news_collection(state.get("news_data"), metadata) == "success"
+                and state.get("macro_news_collection") == metadata
+            )
+        except (ValueError, TypeError, KeyError, OverflowError):
+            return False
+    return True
+
+
 def get_available_agents(state: GraphState) -> list[str]:
     attempts = state.get("agent_attempts", {})
     statuses = state.get("agent_status", {})
-    return [
-        agent for agent in AGENTS
-        if attempts.get(agent, 0) < AGENT_MAX_ATTEMPTS[agent]
-        and not (
-            agent == "interest"
-            and attempts.get(agent, 0) > 0
-            and statuses.get(agent) == "no_data"
-        )
-    ]
+    available = []
+    for agent in AGENTS:
+        count = attempts.get(agent, 0)
+        if count >= AGENT_MAX_ATTEMPTS[agent]:
+            continue
+        if count > 0:
+            if agent == "interest" and statuses.get(agent) == "no_data":
+                continue
+            if agent == "macro" and not macro_retry_allowed(state):
+                continue
+        available.append(agent)
+    return available
 
 
 def get_pending_agents(state: GraphState) -> list[str]:
@@ -76,24 +97,33 @@ def get_quality_issues(state: GraphState) -> dict[str, str]:
 
         status = statuses.get(agent)
         analysis = state.get(f"{agent}_analysis", "")
-        failure_statuses = ("fallback", "error")
-
-        if agent in ("sector", "interest"):
-            failure_statuses = ("fallback", "error", "partial", "no_data")
-
-        if status in failure_statuses:
-            detail = errors.get(agent) or "원인을 확인할 수 없습니다."
+        error = errors.get(agent, "")
+        if status in ("fallback", "error", "partial", "no_data"):
+            detail = error or "원인을 확인할 수 없습니다."
             issues[agent] = f"Agent 실행 상태: {status}. 원인: {detail}"
-
-        elif agent in ("sector", "interest") and status != "success":
+        elif status != "success":
             issues[agent] = (
                 f"{agent.capitalize()} Agent 실행 상태가 유효하지 않습니다: {status}"
             )
-
+        elif not isinstance(error, str) or error != "":
+            issues[agent] = "성공 상태와 오류 정보가 일치하지 않습니다."
         elif not isinstance(analysis, str) or not analysis.strip():
             issues[agent] = "분석 결과가 비어 있습니다."
 
     return issues
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Supervisor 응답에 중복 JSON 키가 있습니다.")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value):
+    raise ValueError("Supervisor 응답에 비표준 JSON 숫자가 있습니다.")
 
 
 def call_supervisor_llm(context: dict) -> dict:
@@ -109,6 +139,8 @@ def call_supervisor_llm(context: dict) -> dict:
         "Interest Agent는 최대 2회 실행하며 no_data 상태는 재실행하지 마세요.\n"
         "partial, no_data, error 상태를 정상 분석으로 해석하지 마세요.\n"
         "재분석할 수 없는 문제가 있다면 해당 상태를 그대로 인정하세요.\n"
+        "뉴스 수집 제한은 같은 뉴스로 Macro를 다시 실행해도 복구되지 않습니다.\n"
+        "정상 분석의 단순 반복이나 표현 수정만을 위한 재분석은 요청하지 마세요.\n"
         "추가 분석이 불필요하거나 불가능하면 next_agent를 summary로 지정하세요.\n"
         "재분석 요청 시 reason에 부족한 근거를 구체적으로 작성하세요.\n"
         "시장 데이터가 없으면 숫자를 만들어 내지 마세요.\n"
@@ -125,10 +157,17 @@ def call_supervisor_llm(context: dict) -> dict:
         ),
         policy=SUPERVISOR_POLICY,
     )
-    raw_result = (response.text or "").strip()
-    if not raw_result:
+    candidates = getattr(response, "candidates", None)
+    if not candidates or len(candidates) != 1:
+        raise ValueError("Supervisor 응답 후보가 유효하지 않습니다.")
+    finish = getattr(candidates[0], "finish_reason", None)
+    if getattr(finish, "name", finish) != "STOP":
+        raise ValueError("Supervisor 응답이 정상 종료되지 않았습니다.")
+    text = getattr(response, "text", None)
+    if not isinstance(text, str) or not text.strip():
         raise ValueError("Supervisor 응답이 비어 있습니다.")
-    decision = json.loads(raw_result)
+    decision = json.loads(text.strip(), object_pairs_hook=_unique_json_object,
+                          parse_constant=_reject_json_constant)
     if not isinstance(decision, dict):
         raise ValueError("Supervisor 응답이 JSON 객체가 아닙니다.")
     return decision
@@ -176,11 +215,11 @@ def choose_next_agent(
         decision = call_supervisor_llm(context)
         selected = decision.get("next_agent")
         reason = decision.get("reason", "")
-        if selected not in allowed:
+        if not isinstance(selected, str) or selected not in allowed:
             raise ValueError(f"허용되지 않은 Agent 선택: {selected}")
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("Supervisor 선택 이유가 비어 있습니다.")
-        return selected, reason[:500], "llm"
+        return selected, reason.strip()[:500], "llm"
     except Exception as error:
         print(f"[WARNING] Supervisor 판단 실패: {error}")
         return fallback, f"Fallback 실행: {type(error).__name__}", "fallback"
@@ -205,6 +244,11 @@ def supervisor_node(state: GraphState) -> dict:
     elif retryable_issues:
         selected = next(agent for agent in AGENTS if agent in retryable_issues)
         reason = f"실패/누락 결과 재분석: {retryable_issues[selected]}"
+        source = "system"
+    elif ("news_collection" in state or "macro_news_collection" in state
+          or state.get("require_cross_collection") is True) and not macro_retry_allowed(state):
+        selected = "summary"
+        reason = "현재 뉴스 수집 제한은 재분석으로 복구할 수 없어 품질 평가 생략"
         source = "system"
     elif state.get("supervisor_llm_disabled", False):
         selected = "summary"
