@@ -1,0 +1,10 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const api = await import(pathToFileURL(path.join(process.env.FINSIGHT_TEST_BUILD, "lib/briefing-api.js")).href);
+const fixture = {id: 7, created_at: "2026-12-08T02:43:00", market_data: [], news_data: [], macro_analysis: "", sector_analysis: "", interest_analysis: "", ai_summary: ""};
+test("email optional and original bodyless request preserved", async t => {t.mock.method(globalThis,"fetch",async(_url, options)=>{assert.equal(options.body,undefined);return Response.json(fixture);});assert.equal((await api.createBriefing()).emailDelivery,"not_requested");});
+test("selected recipient sent once as JSON", async t => {let calls=0;t.mock.method(globalThis,"fetch",async(_url, options)=>{calls++;assert.equal(options.headers["Content-Type"],"application/json");assert.deepEqual(JSON.parse(options.body),{recipient_email:"user@example.com"});return Response.json({...fixture,email_delivery:"submitted"});});assert.equal((await api.createBriefing(undefined,"user@example.com")).emailDelivery,"submitted");assert.equal(calls,1);});
+test("missing or uncertain email status preserves stored briefing",async t=>{for(const status of [undefined,"unconfirmed","unknown"]){const mock=t.mock.method(globalThis,"fetch",async()=>Response.json({...fixture,email_delivery:status}));const result=await api.createBriefing(undefined,"user@example.com");assert.equal(result.id,7);assert.equal(result.emailDelivery,"unconfirmed");mock.mock.restore();}});
+test("invalid recipient blocked before fetch",async t=>{const mock=t.mock.method(globalThis,"fetch",async()=>{throw new Error("unexpected fetch");});for(const address of ["","a@b","a..b@example.com","a@example.com\nBcc:x@example.com","a@example.com,b@example.com"]){assert.equal(api.isValidRecipientEmail(address),false);await assert.rejects(api.createBriefing(undefined,address));}assert.equal(mock.mock.callCount(),0);assert.equal(api.isValidRecipientEmail("user+brief@example.com"),true);});

@@ -5,7 +5,7 @@ import Link from "next/link";
 import { briefingDate, isCurrentBriefing } from "../../lib/briefing-presentation";
 import { buildDecision } from "../../lib/briefing-decision";
 import { buildOrchestration } from "../../lib/briefing-orchestration";
-import { getLatestBriefing, getBriefing, getBriefingHistory, createBriefing } from "../../lib/briefing-api";
+import { getLatestBriefing, getBriefing, getBriefingHistory, createBriefing, isValidRecipientEmail } from "../../lib/briefing-api";
 import { BriefingOperationGate, GENERATION_UNCERTAIN, type BriefingOperation } from "../../lib/briefing-operation";
 import type { BriefingResponse, BriefingHistoryItem } from "../../types/briefing";
 import { buildOverview, sectorGroups, interestStocks as getInterestStocks } from "../../lib/briefing-view";
@@ -111,6 +111,9 @@ export default function BriefingPage() {
   const [history, setHistory] = useState<BriefingHistoryItem[] | null>(null);
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [notice, setNotice] = useState("");
+  const [emailOpen, setEmailOpen] = useState(false);
+  const [emailEnabled, setEmailEnabled] = useState(false);
+  const [recipientEmail, setRecipientEmail] = useState("");
   const [generationUncertain, setGenerationUncertain] = useState(false);
   const [latestId, setLatestId] = useState<number | null>(null);
   const historical = briefing !== null && !isCurrentBriefing(briefing, latestId);
@@ -204,7 +207,7 @@ export default function BriefingPage() {
     };
   }, []);
 
-  async function runOperation(kind: BriefingOperation, id?: number) {
+  async function runOperation(kind: BriefingOperation, id?: number, recipient?: string) {
     const controller = gate.current.begin(kind);
     if (!controller) return;
     setOperation(kind);
@@ -219,9 +222,9 @@ export default function BriefingPage() {
         }
         return;
       }
-      const data = kind === "create" ? await createBriefing(controller.signal)
-        : kind === "detail" && id !== undefined ? await getBriefing(id, controller.signal)
-        : await getLatestBriefing(controller.signal);
+      const created = kind === "create" ? await createBriefing(controller.signal, recipient) : null;
+      const data = created ?? (kind === "detail" && id !== undefined ? await getBriefing(id, controller.signal)
+        : await getLatestBriefing(controller.signal));
       if (controller.signal.aborted) return;
       if (kind === "detail" && data?.id !== id) throw new Error("브리핑 ID 불일치");
       setBriefing(data);
@@ -235,7 +238,10 @@ export default function BriefingPage() {
       setArchiveOpen(false);
       if (kind === "create") {
         setHistory(null);
-        setNotice("새 브리핑이 저장되었습니다. 분석 상태는 아래 리포트에서 확인하세요.");
+        setNotice("새 브리핑이 저장되었습니다. " + (created?.emailDelivery === "submitted"
+          ? "메일 서버가 발송 요청을 수락했습니다. 실제 수신 여부는 메일함에서 확인하세요."
+          : created?.emailDelivery === "unconfirmed" ? "이메일 발송 결과를 확인하지 못했습니다. 브리핑은 정상 저장되었습니다. 자동 재발송은 하지 않습니다."
+          : "이메일 발송은 요청하지 않았습니다."));
       }
     } catch {
       if (controller.signal.aborted) return;
@@ -253,6 +259,18 @@ export default function BriefingPage() {
     }
   }
 
+  function confirmCreation() {
+    const recipient = emailEnabled ? recipientEmail.trim() : undefined;
+    if (recipient !== undefined && !isValidRecipientEmail(recipient)) {
+      setEmailOpen(true);
+      setNotice("올바른 수신 이메일 주소를 입력해 주세요.");
+      return;
+    }
+    const message = recipient === undefined ? "새 시장 브리핑을 생성하시겠습니까? 이메일은 발송하지 않습니다."
+      : `새 시장 브리핑을 생성하고 ${recipient} 주소로 발송하시겠습니까? 본인 또는 수신에 동의한 주소만 사용하세요.`;
+    if (window.confirm(message)) void runOperation("create", undefined, recipient);
+  }
+
   const controls = (
     <div className="border-b border-[#d7dee7] py-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -260,13 +278,22 @@ export default function BriefingPage() {
         <div className="flex flex-wrap items-center gap-5 text-sm font-semibold">
           <button type="button" disabled={operation !== null} onClick={() => void runOperation("latest")} className="bg-transparent py-2 hover:underline disabled:opacity-40">최신 브리핑 ↗</button>
           <button type="button" disabled={operation !== null} aria-expanded={archiveOpen} onClick={() => { setArchiveOpen(!archiveOpen); if (!archiveOpen) void runOperation("history"); }} className="bg-transparent py-2 hover:underline disabled:opacity-40">브리핑 이력 {archiveOpen ? "↑" : "↓"}</button>
-          <button type="button" disabled={operation !== null || generationUncertain} onClick={() => { if (window.confirm("새 시장 브리핑을 생성하시겠습니까? 분석 및 저장 작업이 시작됩니다.")) void runOperation("create"); }} className="rounded-lg bg-[var(--primary)] px-4 py-2.5 text-white disabled:opacity-40">{operation === "create" ? <span className="inline-flex items-center gap-2"><span aria-hidden="true" className="h-4 w-4 rounded-full border-2 border-current border-r-transparent motion-safe:animate-spin" />생성 중</span> : "새 브리핑 생성 +"}</button>
+          <button type="button" disabled={operation !== null} aria-expanded={emailOpen} aria-controls="email-delivery-settings" onClick={() => setEmailOpen(!emailOpen)} className="bg-transparent py-2 hover:underline disabled:opacity-40">이메일 설정 {emailEnabled ? "· ON" : "· OFF"} {emailOpen ? "↑" : "↓"}</button>
+          <button type="button" disabled={operation !== null || generationUncertain} onClick={confirmCreation} className="rounded-lg bg-[var(--primary)] px-4 py-2.5 text-white disabled:opacity-40">{operation === "create" ? <span className="inline-flex items-center gap-2"><span aria-hidden="true" className="h-4 w-4 rounded-full border-2 border-current border-r-transparent motion-safe:animate-spin" />생성 중</span> : "새 브리핑 생성 +"}</button>
         </div>
       </div>
       <div role="status" aria-live="polite" className="text-sm leading-7 text-[var(--muted)]">
         {operation === "create" ? "브리핑 생성 요청 중입니다. 기존 리포트는 유지되며 완료될 때까지 다른 요청은 제한됩니다." : operation ? "브리핑을 조회하는 중입니다." : notice}
       </div>
       {generationUncertain && notice !== GENERATION_UNCERTAIN && <p className="mt-2 text-sm leading-7 text-[var(--warning)]">{GENERATION_UNCERTAIN}</p>}
+      {emailOpen && <section id="email-delivery-settings" className="mt-5 rounded-[16px] border border-[#cbd3dd] bg-white p-4 sm:p-6" aria-label="이메일 수신 설정">
+        <p className="fin-label">EMAIL DELIVERY</p>
+        <h2 className="mt-3 text-2xl font-semibold tracking-tight">시장의 흐름을, 당신의 메일함으로.</h2>
+        <p className="mt-2 break-keep text-sm leading-7 text-[var(--muted)]">새 브리핑을 생성할 때 지정한 이메일로 전달합니다. 본인 또는 수신에 동의한 주소만 입력하세요.</p>
+        <label className="mt-5 flex items-center gap-3 text-sm font-medium"><input type="checkbox" checked={emailEnabled} disabled={operation !== null} onChange={event => setEmailEnabled(event.target.checked)} className="h-4 w-4 accent-[var(--primary)]" />이메일로 브리핑 받기</label>
+        {emailEnabled && <div className="mt-4 max-w-xl"><label htmlFor="briefing-recipient" className="block text-sm font-medium">수신 이메일</label><input id="briefing-recipient" type="email" autoComplete="email" maxLength={254} value={recipientEmail} disabled={operation !== null} onChange={event => setRecipientEmail(event.target.value)} placeholder="example@gmail.com" aria-invalid={recipientEmail.length > 0 && !isValidRecipientEmail(recipientEmail.trim())} aria-describedby="recipient-hint" className="mt-2 w-full min-w-0 rounded-lg border border-[#cbd3dd] bg-white px-3 py-3 text-sm focus-visible:outline-2 focus-visible:outline-[var(--primary)]" /><p id="recipient-hint" className="mt-2 break-keep text-xs leading-6 text-[var(--muted)]">{isValidRecipientEmail(recipientEmail.trim()) ? "입력 형식 정상 · 이메일 주소는 브리핑 DB에 저장되지 않습니다." : "올바른 이메일 주소를 입력하세요."}</p></div>}
+        {!emailEnabled && <p className="mt-3 text-xs text-[var(--muted)]">브리핑은 웹에서만 제공됩니다.</p>}
+      </section>}
       {archiveOpen && <section className="mt-5 rounded-[16px] border border-[#cbd3dd] bg-white p-6" aria-label="브리핑 이력">
         <p className="fin-label">BRIEFING ARCHIVE</p>
         <h2 className="mt-3 text-2xl font-semibold">시장의 흐름을 기록하다.</h2>

@@ -3,6 +3,7 @@ import logging
 
 from fastapi import APIRouter, HTTPException, status
 from sqlalchemy.exc import SQLAlchemyError
+from pydantic import BaseModel, ConfigDict, StrictStr
 
 from app.db.database import SessionLocal
 from app.db.models import Briefing
@@ -11,7 +12,8 @@ from app.db.briefing_repository import persist_briefing
 
 logger = logging.getLogger(__name__)
 from app.graph.briefing_graph import briefing_graph
-from app.services.briefing_service import create_briefing_data, analyze_briefing_data
+from app.services.briefing_service import create_briefing_data, analyze_briefing_data, build_email_body
+from app.services.email_service import send_briefing_email, validate_recipient_email
 from app.utils.briefing_payload import select_briefing_metadata
 from app.utils.public_briefing import public_briefing
 
@@ -20,6 +22,11 @@ router = APIRouter(
     prefix="/briefings",
     tags=["Briefings"],
 )
+
+
+class BriefingRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    recipient_email: StrictStr | None = None
 
 
 def parse_json_field(value: str | None) -> Any:
@@ -79,12 +86,19 @@ def save_briefing(result: dict) -> Briefing:
         "결과를 데이터베이스에 저장합니다."
     ),
 )
-def run_briefing():
+def run_briefing(request: BriefingRunRequest | None = None):
+    recipient = request.recipient_email if request is not None else None
+    if recipient is not None:
+        try:
+            recipient = validate_recipient_email(recipient)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="수신 이메일 형식이 올바르지 않습니다.") from exc
+
     try:
         result = generate_briefing_result()
         saved_briefing = save_briefing(result)
 
-        return public_briefing({
+        response = public_briefing({
             "message": "브리핑 생성 및 저장이 완료되었습니다.",
             "id": saved_briefing.id,
             "created_at": saved_briefing.created_at,
@@ -96,6 +110,20 @@ def run_briefing():
             "ai_summary": result["final_summary"],
             **select_briefing_metadata(result),
         })
+        if recipient is not None:
+            try:
+                email_result = {**response, "final_summary": response["ai_summary"]}
+                body = build_email_body(response, email_result, saved_briefing)
+                send_briefing_email(
+                    subject="FinSight Daily Briefing",
+                    body=body,
+                    recipient_email=recipient,
+                )
+                response["email_delivery"] = "submitted"
+            except Exception as exc:
+                logger.warning("이메일 발송 결과 미확인: briefing_id=%s type=%s", saved_briefing.id, type(exc).__name__)
+                response["email_delivery"] = "unconfirmed"
+        return response
 
     except HTTPException:
         raise

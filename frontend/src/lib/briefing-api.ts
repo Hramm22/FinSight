@@ -11,7 +11,7 @@ function baseUrl(): string {
   return configured.replace(/\/+$/, "") + "/api/briefings";
 }
 
-async function request(path: string, method: "GET" | "POST", timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
+async function request(path: string, method: "GET" | "POST", timeoutMs: number, signal?: AbortSignal, body?: { recipient_email: string }): Promise<unknown> {
   const controller = new AbortController();
   const cancel = () => controller.abort();
   if (signal?.aborted) cancel();
@@ -19,7 +19,8 @@ async function request(path: string, method: "GET" | "POST", timeoutMs: number, 
   const timer = setTimeout(cancel, timeoutMs);
   try {
     const response = await fetch(baseUrl() + path, {
-      method, headers: { Accept: "application/json" }, cache: "no-store", signal: controller.signal,
+      method, headers: { Accept: "application/json", ...(body ? { "Content-Type": "application/json" } : {}) },
+      ...(body ? { body: JSON.stringify(body) } : {}), cache: "no-store", signal: controller.signal,
     });
     if (!response.ok) throw new BriefingApiError("브리핑 요청에 실패했습니다.", response.status);
     return await response.json();
@@ -46,6 +47,23 @@ export async function getBriefingHistory(limit = 20, signal?: AbortSignal) {
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new BriefingApiError("조회 범위는 1~100개입니다.");
   return adaptHistory(await request(`?limit=${limit}`, "GET", 15000, signal));
 }
-export async function createBriefing(signal?: AbortSignal) {
-  return adaptBriefing(await request("/run", "POST", 300000, signal));
+export function isValidRecipientEmail(value: string): boolean {
+  if (value.length > 254 || /[^\x21-\x7e]/.test(value)) return false;
+  const parts = value.split("@");
+  if (parts.length !== 2) return false;
+  const [local, domain] = parts;
+  const labels = domain.split(".");
+  return local.length <= 64 && /^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*$/.test(local)
+    && labels.length >= 2 && labels.every(label => /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(label));
+}
+
+export async function createBriefing(signal?: AbortSignal, recipientEmail?: string) {
+  if (recipientEmail !== undefined && !isValidRecipientEmail(recipientEmail)) throw new BriefingApiError("수신 이메일 형식이 올바르지 않습니다.");
+  const raw = await request("/run", "POST", 300000, signal,
+    recipientEmail === undefined ? undefined : { recipient_email: recipientEmail });
+  const data = adaptBriefing(raw);
+  const delivery = (raw as Record<string, unknown>).email_delivery;
+  const emailDelivery: "not_requested" | "submitted" | "unconfirmed" = recipientEmail === undefined
+    ? "not_requested" : delivery === "submitted" ? "submitted" : "unconfirmed";
+  return { ...data, emailDelivery };
 }
