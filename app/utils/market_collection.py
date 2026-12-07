@@ -1,4 +1,5 @@
-import re
+from app.utils.ticker import valid_ticker
+
 from datetime import date, timedelta
 
 from app.utils.momentum import is_valid_number, validate_return
@@ -8,8 +9,6 @@ RETURN_PERIODS = {"month": (30, "month_return"), "three_months": (90, "three_mon
 FAILURE_CODES = {"collection_error", "invalid_summary", "date_mismatch"}
 
 
-def valid_ticker(value):
-    return isinstance(value, str) and re.fullmatch(r"[0-9]{6}", value) is not None
 
 
 def valid_name(value):

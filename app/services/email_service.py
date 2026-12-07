@@ -1,5 +1,6 @@
 import os
 import smtplib
+import ssl
 
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
@@ -8,6 +9,8 @@ from dotenv import load_dotenv
 
 
 load_dotenv()
+
+SMTP_TIMEOUT_SECONDS = 15
 
 EMAIL_ADDRESS = os.getenv("EMAIL_ADDRESS")
 EMAIL_APP_PASSWORD = os.getenv("EMAIL_APP_PASSWORD")
@@ -34,8 +37,8 @@ def send_briefing_email(subject: str, body: str):
         )
     )
 
-    with smtplib.SMTP("smtp.gmail.com", 587) as server:
-        server.starttls()
+    with smtplib.SMTP("smtp.gmail.com", 587, timeout=SMTP_TIMEOUT_SECONDS) as server:
+        server.starttls(context=ssl.create_default_context())
 
         server.login(
             EMAIL_ADDRESS,

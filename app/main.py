@@ -1,10 +1,19 @@
+from contextlib import asynccontextmanager
+from app.db.migrations import initialize_database
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.briefing import router as briefing_router
 
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    initialize_database()
+    yield
+
+
 app = FastAPI(
+    lifespan=lifespan,
     title="FinSight API",
     description=(
         "경제 뉴스와 국내 주식 시장 데이터를 수집하고, "

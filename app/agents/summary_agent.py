@@ -152,6 +152,7 @@ def create_ai_commentary(
 
 class SummaryResult(TypedDict):
     final_summary: str
+    summary_commentary: str
     summary_status: Literal["success", "fallback"]
     summary_error: str
     summary_error_status: int | None
@@ -208,6 +209,7 @@ def create_final_summary_with_status(
     )
     return {
         "final_summary": final_summary,
+        "summary_commentary": ai_summary,
         "summary_status": summary_status,
         "summary_error": summary_error,
         "summary_error_status": summary_error_status,

@@ -1,4 +1,3 @@
-import json
 import logging
 
 from app.collectors.market_collector import collect_market_summaries
@@ -6,7 +5,10 @@ from app.utils.market_collection import validate_market_collection
 from app.collectors.market_interest_collector import collect_market_interest
 from app.collectors.news_collector import collect_news
 from app.utils.news_collection import validate_news_collection
-from app.db.database import Base, SessionLocal, engine
+from app.db.database import SessionLocal
+from app.db.migrations import initialize_database
+from app.db.briefing_repository import persist_briefing
+from app.utils.briefing_payload import build_briefing_payload
 from app.db.models import Briefing
 from app.graph.briefing_graph import briefing_graph
 from app.services.email_service import send_briefing_email
@@ -14,7 +16,6 @@ from app.services.email_service import send_briefing_email
 
 logger = logging.getLogger(__name__)
 
-Base.metadata.create_all(bind=engine)
 
 
 def build_extra_tickers_from_interest_candidates(
@@ -92,33 +93,28 @@ def create_briefing_data() -> dict:
     }
 
 
-def save_briefing(
-    briefing_data: dict,
-    graph_result: dict,
-) -> Briefing:
-    db = SessionLocal()
+def analyze_briefing_data(briefing_data: dict, *, invoke=None) -> dict:
+    graph_input = {
+        "news_data": briefing_data["news_data"],
+        "market_data": briefing_data["market_data"],
+        "prefetched_interest": briefing_data.get("prefetched_interest"),
+    }
+    for key in ("market_collection", "news_collection", "require_cross_collection"):
+        if key in briefing_data:
+            graph_input[key] = briefing_data[key]
+    if invoke is None:
+        invoke = briefing_graph.invoke
+    graph_result = invoke(graph_input)
+    return build_briefing_payload(briefing_data, graph_result)
 
-    briefing = Briefing(
-        market_data=json.dumps(
-            briefing_data["market_data"],
-            ensure_ascii=False,
-        ),
-        news_data=json.dumps(
-            briefing_data["news_data"],
-            ensure_ascii=False,
-        ),
-        macro_analysis=graph_result["macro_analysis"],
-        sector_analysis=graph_result["sector_analysis"],
-        interest_analysis=graph_result["interest_analysis"],
-        ai_summary=graph_result["final_summary"],
-    )
 
-    db.add(briefing)
-    db.commit()
-    db.refresh(briefing)
-    db.close()
+def save_briefing_payload(result: dict) -> Briefing:
+    initialize_database()
+    return persist_briefing(result, session_factory=SessionLocal)
 
-    return briefing
+
+def save_briefing(briefing_data: dict, graph_result: dict) -> Briefing:
+    return save_briefing_payload(build_briefing_payload(briefing_data, graph_result))
 
 
 def format_market_data(market_data: list[dict]) -> str:
@@ -221,16 +217,7 @@ if __name__ == "__main__":
     print("LangGraph 실행")
     print("=" * 60)
 
-    result = briefing_graph.invoke(
-        {
-            "require_cross_collection": True,
-            "news_data": briefing_data["news_data"],
-            "market_data": briefing_data["market_data"],
-            "prefetched_interest": briefing_data["prefetched_interest"],
-            "market_collection": briefing_data["market_collection"],
-            "news_collection": briefing_data["news_collection"],
-        }
-    )
+    result = analyze_briefing_data(briefing_data)
 
     print("\n" + "=" * 60)
     print("Macro Agent 결과")
@@ -247,10 +234,7 @@ if __name__ == "__main__":
     print("=" * 60)
     print(result["interest_analysis"])
 
-    saved_briefing = save_briefing(
-        briefing_data,
-        result,
-    )
+    saved_briefing = save_briefing_payload(result)
 
     email_body = build_email_body(
         briefing_data,

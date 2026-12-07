@@ -18,3 +18,5 @@ class Briefing(Base):
     sector_analysis = Column(Text, nullable=False)
     interest_analysis = Column(Text, nullable=False)
     ai_summary = Column(Text, nullable=False)
+
+    analysis_metadata = Column(Text, nullable=True)

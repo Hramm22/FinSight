@@ -28,7 +28,8 @@ class SummaryStatusTests(unittest.TestCase):
         ) as formatter, patch.object(s.time, "perf_counter", side_effect=[10.0, 11.25]):
             result = s.create_final_summary_with_status("M", "S", "I", decision=decision)
         self.assertEqual(result, {
-            "final_summary": "브리핑", "summary_status": "success", "summary_error": "",
+            "final_summary": "브리핑", "summary_commentary": "정상 요약",
+            "summary_status": "success", "summary_error": "",
             "summary_error_status": None, "summary_elapsed_seconds": 1.25,
             "summary_model": s.GEMINI_MODEL,
         })
@@ -48,6 +49,7 @@ class SummaryStatusTests(unittest.TestCase):
         self.assertEqual(result["summary_status"], "fallback")
         self.assertEqual(result["summary_error"], "FakeAPIError")
         self.assertEqual(result["summary_error_status"], 504)
+        self.assertEqual(result["summary_commentary"], s.FALLBACK_SUMMARY)
         self.assertNotIn("private transport detail", json.dumps(result))
         self.assertEqual(formatter.call_args.kwargs["ai_summary"], s.FALLBACK_SUMMARY)
         ai.assert_called_once()
@@ -114,6 +116,7 @@ class SummaryStatusTests(unittest.TestCase):
         self.assertEqual(result["summary_status"], "success")
         self.assertEqual(result["summary_error"], "")
         self.assertIn("정상 요약", result["final_summary"])
+        self.assertEqual(result["summary_commentary"], "정상 요약")
         self.assertEqual(state, original)
         call.assert_called_once()
         json.dumps(result, allow_nan=False)
@@ -141,7 +144,7 @@ class SummaryStatusTests(unittest.TestCase):
 
     def test_graph_state_declares_summary_fields(self):
         fields = g.DecisionGraphState.__annotations__
-        for key in ("summary_status", "summary_error", "summary_error_status",
+        for key in ("summary_commentary", "summary_status", "summary_error", "summary_error_status",
                     "summary_elapsed_seconds", "summary_model"):
             self.assertIn(key, fields)
 

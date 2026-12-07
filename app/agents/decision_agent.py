@@ -1,3 +1,5 @@
+from app.utils.ticker import valid_ticker
+
 import json
 import os
 import re
@@ -62,7 +64,7 @@ def _verified_stocks(state: dict) -> list[dict]:
             return []
 
         ticker = stock.get("ticker")
-        if not isinstance(ticker, str) or not re.fullmatch(r"[0-9]{6}", ticker):
+        if not valid_ticker(ticker):
             return []
         if ticker in by_ticker:
             return []
@@ -329,7 +331,6 @@ def parse_decision(raw: str, context: dict) -> dict:
     side = data.get("side", "")
     if not isinstance(ticker, str) or not isinstance(side, str):
         return no_action("종목 또는 거래 방향 형식이 잘못되었습니다.")
-    ticker = ticker.strip()
     side = side.upper().strip()
     evidence = data.get("evidence")
 
@@ -342,10 +343,11 @@ def parse_decision(raw: str, context: dict) -> dict:
         return no_action("근거 목록 형식이 잘못되었습니다.")
 
     if action == "PROPOSE_TRADE":
-        allowed = {str(x["ticker"]) for x in context["stocks"]}
+        allowed = {x["ticker"] for x in context["stocks"] if valid_ticker(x.get("ticker"))}
 
         if (
-            ticker not in allowed
+            not valid_ticker(ticker)
+            or ticker not in allowed
             or side not in {"BUY", "SELL"}
             or len(evidence) != 1
         ):

@@ -1,5 +1,6 @@
+from app.utils.ticker import valid_ticker as is_valid_ticker
+
 import logging
-import re
 from collections import Counter
 from copy import deepcopy
 
@@ -16,7 +17,6 @@ from app.utils.momentum import (
 
 logger = logging.getLogger(__name__)
 
-TICKER_PATTERN = re.compile(r"[0-9]{6}")
 _NO_COLLECTION = object()
 
 TITLE_MAP = {
@@ -43,11 +43,6 @@ PARTIAL_NOTICE = (
 )
 
 
-def is_valid_ticker(value) -> bool:
-    return (
-        isinstance(value, str)
-        and TICKER_PATTERN.fullmatch(value) is not None
-    )
 
 
 def validate_stock(stock: dict) -> dict:
@@ -62,7 +57,7 @@ def validate_stock(stock: dict) -> dict:
 
     if not is_valid_ticker(ticker):
         raise ValueError(
-            "티커는 6자리 숫자 문자열이어야 합니다."
+            "티커는 지원되는 6자리 종목 코드 문자열이어야 합니다."
         )
 
     if (

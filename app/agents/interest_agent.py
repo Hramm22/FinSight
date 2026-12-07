@@ -1,3 +1,5 @@
+from app.utils.ticker import valid_ticker
+
 import logging
 import re
 from collections import Counter
@@ -14,8 +16,6 @@ ERROR_NOTICE = "[Interest Agent 분석 실패] 유효한 관심 종목 데이터
 STATUSES = {"success", "partial", "no_data", "error"}
 
 
-def valid_ticker(value):
-    return isinstance(value, str) and re.fullmatch(r"[0-9]{6}", value) is not None
 
 
 def normalize_rate(rate: float | None) -> float | None:

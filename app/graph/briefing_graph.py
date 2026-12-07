@@ -14,6 +14,7 @@ from app.collectors.market_interest_collector import collect_market_interest
 
 
 class DecisionGraphState(GraphState, total=False):
+    summary_commentary: str
     summary_status: str
     summary_error: str
     summary_error_status: int | None

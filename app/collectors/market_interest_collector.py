@@ -1,3 +1,5 @@
+from app.utils.ticker import valid_ticker
+
 import logging
 import re
 from datetime import date
@@ -55,8 +57,6 @@ EXCLUDE_KEYWORDS = (
 )
 
 
-def valid_ticker(value):
-    return isinstance(value, str) and re.fullmatch(r"[0-9]{6}", value) is not None
 
 
 def clean_number(value: str) -> int:
