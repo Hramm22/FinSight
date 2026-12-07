@@ -1,0 +1,11 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const { BriefingOperationGate } = await import(pathToFileURL(path.join(process.env.FINSIGHT_TEST_BUILD,"lib/briefing-operation.js")).href);
+test("duplicate creation is blocked synchronously",()=>{const g=new BriefingOperationGate();const c=g.begin("create");assert.ok(c);assert.equal(g.begin("create"),null);});
+test("read and write operations cannot overlap",()=>{const g=new BriefingOperationGate();const c=g.begin("history");assert.equal(g.begin("create"),null);g.finish(c);assert.ok(g.begin("create"));});
+test("successful creation releases gate",()=>{const g=new BriefingOperationGate();g.finish(g.begin("create"));assert.ok(g.begin("create"));});
+test("uncertain generation blocks further writes but allows reads",()=>{const g=new BriefingOperationGate();g.finish(g.begin("create"),true);assert.equal(g.begin("create"),null);g.finish(g.begin("latest"));assert.equal(g.begin("create"),null);assert.ok(g.begin("history"));});
+test("cancel aborts active request",()=>{const g=new BriefingOperationGate();const c=g.begin("detail");g.cancel();assert.equal(c.signal.aborted,true);assert.ok(g.begin("latest"));});
+test("stale completion cannot unlock newer request",()=>{const g=new BriefingOperationGate();const c=g.begin("detail");g.cancel();const newer=g.begin("latest");g.finish(c,true);assert.equal(g.begin("create"),null);g.finish(newer);assert.ok(g.begin("create"));});

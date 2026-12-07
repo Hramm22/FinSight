@@ -1,317 +1,15 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import { briefingDate, isCurrentBriefing } from "../../lib/briefing-presentation";
+import { buildDecision } from "../../lib/briefing-decision";
+import { buildOrchestration } from "../../lib/briefing-orchestration";
+import { getLatestBriefing, getBriefing, getBriefingHistory, createBriefing } from "../../lib/briefing-api";
+import { BriefingOperationGate, GENERATION_UNCERTAIN, type BriefingOperation } from "../../lib/briefing-operation";
+import type { BriefingResponse, BriefingHistoryItem } from "../../types/briefing";
+import { buildOverview, sectorGroups, interestStocks as getInterestStocks } from "../../lib/briefing-view";
 import type { Dispatch, RefObject, SetStateAction } from "react";
-
-type MarketDataItem = {
-  ticker: string;
-  name: string;
-  current_price: number;
-  month_return: number;
-  three_month_return: number;
-  year_return: number;
-};
-
-type NewsDataItem = {
-  source: string;
-  title: string;
-  link: string;
-  market_score?: number;
-  matched_keywords?: string[];
-  is_market_related?: boolean;
-};
-
-type BriefingResponse = {
-  id: number;
-  created_at: string;
-  market_data: MarketDataItem[];
-  news_data: NewsDataItem[];
-  macro_analysis: string;
-  sector_analysis: string;
-  interest_analysis: string;
-  ai_summary: string;
-};
-
-type SectorGroup = {
-  title: "강세" | "긍정 관찰" | "주의 관찰" | "약세";
-  tone: "positive" | "primary" | "warning" | "negative";
-  stocks: string[];
-};
-
-const sectorGroupMeta: Array<Pick<SectorGroup, "title" | "tone">> = [
-  { title: "강세", tone: "positive" },
-  { title: "긍정 관찰", tone: "primary" },
-  { title: "주의 관찰", tone: "warning" },
-  { title: "약세", tone: "negative" },
-];
-
-function classifyMarketItem(
-  item: MarketDataItem,
-): SectorGroup["title"] | "중립" {
-  const momentumScore =
-    item.month_return * 0.5 +
-    item.three_month_return * 0.3 +
-    item.year_return * 0.2;
-
-  if (momentumScore >= 30 && item.month_return >= 0) {
-    return "강세";
-  }
-
-  if (momentumScore >= 10) {
-    return "긍정 관찰";
-  }
-
-  if (momentumScore <= -20) {
-    return "약세";
-  }
-
-  if (item.month_return <= -10 || item.three_month_return <= -10) {
-    return "주의 관찰";
-  }
-
-  return "중립";
-}
-
-function extractSectorDistribution(
-  analysis: string,
-  marketData: MarketDataItem[],
-): SectorGroup[] {
-  const normalizedAnalysis = analysis.replace(/\r/g, "");
-  const groupedStocks = new Map<SectorGroup["title"], string[]>(
-    sectorGroupMeta.map(({ title }) => [title, []]),
-  );
-  const assignedTickers = new Set<string>();
-
-  const categoryPatterns: Array<{
-    title: SectorGroup["title"];
-    pattern: RegExp;
-  }> = [
-    { title: "긍정 관찰", pattern: /긍정\s*관찰/ },
-    { title: "주의 관찰", pattern: /주의\s*관찰/ },
-    { title: "강세", pattern: /강세/ },
-    { title: "약세", pattern: /약세/ },
-  ];
-
-  const lines = normalizedAnalysis
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
-
-  let currentCategory: SectorGroup["title"] | null = null;
-
-  for (const line of lines) {
-    const matchedCategory = categoryPatterns.find(({ pattern }) =>
-      pattern.test(line),
-    );
-
-    if (matchedCategory) {
-      currentCategory = matchedCategory.title;
-    }
-
-    for (const item of marketData) {
-      if (assignedTickers.has(item.ticker)) {
-        continue;
-      }
-
-      const containsStock =
-        line.includes(item.name) || line.includes(item.ticker);
-
-      if (!containsStock) {
-        continue;
-      }
-
-      const inlineCategory = categoryPatterns.find(({ pattern }) =>
-        pattern.test(line),
-      )?.title;
-      const category = inlineCategory ?? currentCategory;
-
-      if (category) {
-        groupedStocks.get(category)?.push(item.name);
-        assignedTickers.add(item.ticker);
-      }
-    }
-  }
-
-  for (const item of marketData) {
-    if (assignedTickers.has(item.ticker)) {
-      continue;
-    }
-
-    const category = classifyMarketItem(item);
-
-    if (category !== "중립") {
-      groupedStocks.get(category)?.push(item.name);
-    }
-  }
-
-  return sectorGroupMeta.map(({ title, tone }) => ({
-    title,
-    tone,
-    stocks: groupedStocks.get(title) ?? [],
-  }));
-}
-
-type InterestStock = {
-  rank: string;
-  name: string;
-  ticker: string;
-  currentPrice: string;
-  change: number;
-  changeLabel: string;
-  type: string;
-  chart: string;
-};
-
-const circledRankMap: Record<string, number> = {
-  "①": 1,
-  "②": 2,
-  "③": 3,
-  "④": 4,
-  "⑤": 5,
-  "⑥": 6,
-  "⑦": 7,
-  "⑧": 8,
-  "⑨": 9,
-  "⑩": 10,
-};
-
-function normalizeStockName(value: string) {
-  return value
-    .replace(/\([^)]*\)/g, "")
-    .replace(/[\[\]{}]/g, "")
-    .replace(/\s+/g, "")
-    .trim()
-    .toLowerCase();
-}
-
-function normalizeInterestType(value: string) {
-  const normalized = value.trim().replace(/\s+/g, " ");
-
-  if (/뉴스\s*기반/.test(normalized)) {
-    return "뉴스 기반 관심";
-  }
-
-  if (/단순\s*급등/.test(normalized)) {
-    return "단순 급등";
-  }
-
-  return normalized.replace(/\s*종목$/, "") || "관심 종목";
-}
-
-function formatPrice(value: number | undefined) {
-  if (typeof value !== "number" || !Number.isFinite(value)) {
-    return "정보 없음";
-  }
-
-  return `${Math.round(value).toLocaleString("ko-KR")}원`;
-}
-
-function formatReturn(value: number) {
-  const sign = value > 0 ? "+" : "";
-  return `${sign}${value.toFixed(2)}%`;
-}
-
-function createMiniChartPoints(change: number, index: number) {
-  const startY = change >= 0 ? 31 : 10;
-  const endY = change >= 0 ? 9 : 32;
-  const amplitude = Math.min(Math.abs(change) / 5, 7);
-  const points: string[] = [];
-
-  for (let step = 0; step < 9; step += 1) {
-    const progress = step / 8;
-    const baseY = startY + (endY - startY) * progress;
-    const wave = Math.sin((step + index) * 1.35) * amplitude;
-    const y = Math.max(5, Math.min(35, baseY + wave));
-    points.push(`${4 + step * 14},${y.toFixed(1)}`);
-  }
-
-  return points.join(" ");
-}
-
-function extractInterestStocks(
-  analysis: string,
-  marketData: MarketDataItem[],
-): InterestStock[] {
-  const lines = analysis
-    .replace(/\r/g, "")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
-
-  const parsedItems: Array<{
-    rank: number;
-    header: string;
-    type: string;
-    change: number | null;
-  }> = [];
-
-  let currentItem: (typeof parsedItems)[number] | null = null;
-
-  for (const line of lines) {
-    const circledMatch = line.match(/^([①②③④⑤⑥⑦⑧⑨⑩])\s*(.+)$/);
-    const numericMatch = line.match(/^(\d{1,2})[.)]\s*(.+)$/);
-    const rank = circledMatch
-      ? circledRankMap[circledMatch[1]]
-      : numericMatch
-        ? Number(numericMatch[1])
-        : null;
-    const header = circledMatch?.[2] ?? numericMatch?.[2];
-
-    if (rank !== null && header && rank >= 1 && rank <= 10) {
-      currentItem = {
-        rank,
-        header: header.trim(),
-        type: "관심 종목",
-        change: null,
-      };
-      parsedItems.push(currentItem);
-      continue;
-    }
-
-    if (!currentItem) {
-      continue;
-    }
-
-    const typeMatch = line.match(/^구분\s*:\s*(.+)$/);
-
-    if (typeMatch) {
-      currentItem.type = normalizeInterestType(typeMatch[1]);
-      continue;
-    }
-
-    const changeMatch = line.match(/등락률\s*:\s*([+-]?\d+(?:\.\d+)?)\s*%/);
-
-    if (changeMatch) {
-      currentItem.change = Number(changeMatch[1]);
-    }
-  }
-
-  return parsedItems
-    .sort((a, b) => a.rank - b.rank)
-    .slice(0, 5)
-    .map((item, index) => {
-      const tickerFromHeader = item.header.match(/\((\d{6})\)/)?.[1];
-      const headerName = item.header.replace(/\(\d{6}\)/g, "").trim();
-      const normalizedHeaderName = normalizeStockName(headerName);
-      const matchedMarketItem = marketData.find(
-        (marketItem) =>
-          marketItem.ticker === tickerFromHeader ||
-          normalizeStockName(marketItem.name) === normalizedHeaderName,
-      );
-      const change = item.change ?? matchedMarketItem?.month_return ?? 0;
-
-      return {
-        rank: String(index + 1).padStart(2, "0"),
-        name: matchedMarketItem?.name ?? headerName,
-        ticker: matchedMarketItem?.ticker ?? tickerFromHeader ?? "------",
-        currentPrice: formatPrice(matchedMarketItem?.current_price),
-        change,
-        changeLabel: formatReturn(change),
-        type: item.type,
-        chart: createMiniChartPoints(change, index),
-      };
-    });
-}
 
 const NEWS_BATCH_SIZE = 5;
 
@@ -338,28 +36,10 @@ const agentSteps = [
   },
 ];
 
-const summarySignals = [
-  {
-    label: "시장 흐름",
-    value: "변동성 확대",
-    description:
-      "코스피와 코스닥의 혼조 흐름이 확인돼 방향성보다 변동성 관리가 중요합니다.",
-  },
-  {
-    label: "주요 테마",
-    value: "AI 기업 이슈",
-    description:
-      "AI 기업의 상장 추진과 금융·산업 분야 AI 도입 뉴스가 집중됐습니다.",
-  },
-  {
-    label: "확인 포인트",
-    value: "선별적 관찰",
-    description:
-      "강세 종목과 단기 급등 종목을 구분하고 추격 매수보다 근거 확인이 필요합니다.",
-  },
-];
-
 function toneClasses(tone: string) {
+  if (tone === "neutral") {
+    return { text: "text-[var(--neutral)]", dot: "bg-[var(--neutral)]", background: "bg-[var(--neutral-soft)]", border: "border-[#d5dce5]" };
+  }
   if (tone === "positive") {
     return {
       text: "text-[var(--positive)]",
@@ -395,41 +75,6 @@ function toneClasses(tone: string) {
   };
 }
 
-function MiniPriceChart({
-  points,
-  trend,
-}: {
-  points: string;
-  trend: number;
-}) {
-  return (
-    <svg
-      viewBox="0 0 120 40"
-      role="img"
-      aria-label="최근 주가 흐름 미리보기"
-      className="h-[38px] w-[110px]"
-    >
-      <line
-        x1="0"
-        y1="35"
-        x2="120"
-        y2="35"
-        stroke="currentColor"
-        strokeOpacity="0.12"
-      />
-
-      <polyline
-        points={points}
-        fill="none"
-        stroke={trend < 0 ? "var(--negative)" : "var(--positive)"}
-        strokeWidth="2.2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  );
-}
-
 function SectionHeading({
   label,
   title,
@@ -440,13 +85,13 @@ function SectionHeading({
   description?: string;
 }) {
   return (
-    <div className="flex flex-col justify-between gap-5 md:flex-row md:items-end">
+    <div className="flex flex-col justify-between gap-5 lg:flex-row lg:items-end">
       <div>
         <p className="text-[11px] font-semibold tracking-[0.16em] text-[var(--primary)] uppercase">
           {label}
         </p>
 
-        <h2 className="mt-3 text-[34px] font-semibold tracking-[-0.045em] md:text-[44px]">
+        <h2 className="mt-3 break-keep text-[28px] font-semibold tracking-[-0.045em] sm:text-[34px] md:text-[44px]">
           {title}
         </h2>
       </div>
@@ -460,28 +105,16 @@ function SectionHeading({
   );
 }
 
-function extractSectionSummary(text: string, marker: string) {
-  const markerIndex = text.indexOf(marker);
-
-  if (markerIndex === -1) {
-    return "";
-  }
-
-  return text
-    .slice(markerIndex + marker.length)
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean)[0] ?? "";
-}
-
-function extractMacroFlows(text: string) {
-  return Array.from(text.matchAll(/시장 흐름:\s*([^\n]+)/g))
-    .map((match) => match[1].trim())
-    .slice(0, 2);
-}
-
 export default function BriefingPage() {
   const [briefing, setBriefing] = useState<BriefingResponse | null>(null);
+  const [operation, setOperation] = useState<BriefingOperation | null>(null);
+  const [history, setHistory] = useState<BriefingHistoryItem[] | null>(null);
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [generationUncertain, setGenerationUncertain] = useState(false);
+  const [latestId, setLatestId] = useState<number | null>(null);
+  const historical = briefing !== null && !isCurrentBriefing(briefing, latestId);
+  const gate = useRef(new BriefingOperationGate());
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [visibleNewsCount, setVisibleNewsCount] = useState(NEWS_BATCH_SIZE);
@@ -513,7 +146,7 @@ export default function BriefingPage() {
 
       window.setTimeout(() => {
         sectionRef.current?.scrollIntoView({
-          behavior: "smooth",
+          behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
           block: "start",
         });
       }, 120);
@@ -525,7 +158,7 @@ export default function BriefingPage() {
 
     window.setTimeout(() => {
       detailRef.current?.scrollIntoView({
-        behavior: "smooth",
+        behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
         block: "start",
       });
     }, 120);
@@ -533,36 +166,18 @@ export default function BriefingPage() {
 
   useEffect(() => {
     const controller = new AbortController();
+    const operationGate = gate.current;
 
     async function fetchBriefing() {
       try {
         setLoading(true);
         setError("");
 
-        const response = await fetch(
-          "http://127.0.0.1:8000/api/briefings/latest",
-          {
-            method: "GET",
-            headers: {
-              Accept: "application/json",
-            },
-            cache: "no-store",
-            signal: controller.signal,
-          },
-        );
-
-        if (!response.ok) {
-          throw new Error(
-            `브리핑 조회에 실패했습니다. 상태 코드: ${response.status}`,
-          );
-        }
-
-        const data: BriefingResponse = await response.json();
-
-        console.log("===== FinSight API 응답 =====");
-        console.log(data);
+        const data = await getLatestBriefing(controller.signal);
+        if (controller.signal.aborted) return;
 
         setBriefing(data);
+        setLatestId(data?.id ?? null);
         setVisibleNewsCount(NEWS_BATCH_SIZE);
         setIsSummaryExpanded(false);
         setIsMacroExpanded(false);
@@ -573,8 +188,7 @@ export default function BriefingPage() {
           return;
         }
 
-        console.error("FinSight API 호출 오류:", err);
-        setError("브리핑을 불러오지 못했습니다.");
+        if (!controller.signal.aborted) setError("브리핑을 불러오지 못했습니다.");
       } finally {
         if (!controller.signal.aborted) {
           setLoading(false);
@@ -586,8 +200,84 @@ export default function BriefingPage() {
 
     return () => {
       controller.abort();
+      operationGate.cancel();
     };
   }, []);
+
+  async function runOperation(kind: BriefingOperation, id?: number) {
+    const controller = gate.current.begin(kind);
+    if (!controller) return;
+    setOperation(kind);
+    setNotice("");
+    let uncertain = false;
+    try {
+      if (kind === "history") {
+        const entries = await getBriefingHistory(100, controller.signal);
+        if (!controller.signal.aborted) {
+          setHistory(entries);
+          setLatestId(entries.length ? Math.max(...entries.map(item => item.id)) : null);
+        }
+        return;
+      }
+      const data = kind === "create" ? await createBriefing(controller.signal)
+        : kind === "detail" && id !== undefined ? await getBriefing(id, controller.signal)
+        : await getLatestBriefing(controller.signal);
+      if (controller.signal.aborted) return;
+      if (kind === "detail" && data?.id !== id) throw new Error("브리핑 ID 불일치");
+      setBriefing(data);
+      setError("");
+      if (kind !== "detail") setLatestId(data?.id ?? null);
+      setVisibleNewsCount(NEWS_BATCH_SIZE);
+      setIsSummaryExpanded(false);
+      setIsMacroExpanded(false);
+      setIsSectorExpanded(false);
+      setIsInterestExpanded(false);
+      setArchiveOpen(false);
+      if (kind === "create") {
+        setHistory(null);
+        setNotice("새 브리핑이 저장되었습니다. 분석 상태는 아래 리포트에서 확인하세요.");
+      }
+    } catch {
+      if (controller.signal.aborted) return;
+      if (kind === "create") {
+        uncertain = true;
+        setGenerationUncertain(true);
+        setHistory(null);
+        setNotice(GENERATION_UNCERTAIN);
+      } else {
+        setNotice("조회하지 못했습니다. 기존 화면을 유지합니다. 다시 조회해 주세요.");
+      }
+    } finally {
+      gate.current.finish(controller, uncertain);
+      if (!controller.signal.aborted) setOperation(null);
+    }
+  }
+
+  const controls = (
+    <div className="border-b border-[#d7dee7] py-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <p className="fin-label">{historical ? "ARCHIVED BRIEFING" : "BRIEFING WORKSPACE"}</p>
+        <div className="flex flex-wrap items-center gap-5 text-sm font-semibold">
+          <button type="button" disabled={operation !== null} onClick={() => void runOperation("latest")} className="bg-transparent py-2 hover:underline disabled:opacity-40">최신 브리핑 ↗</button>
+          <button type="button" disabled={operation !== null} aria-expanded={archiveOpen} onClick={() => { setArchiveOpen(!archiveOpen); if (!archiveOpen) void runOperation("history"); }} className="bg-transparent py-2 hover:underline disabled:opacity-40">브리핑 이력 {archiveOpen ? "↑" : "↓"}</button>
+          <button type="button" disabled={operation !== null || generationUncertain} onClick={() => { if (window.confirm("새 시장 브리핑을 생성하시겠습니까? 분석 및 저장 작업이 시작됩니다.")) void runOperation("create"); }} className="rounded-lg bg-[var(--primary)] px-4 py-2.5 text-white disabled:opacity-40">{operation === "create" ? <span className="inline-flex items-center gap-2"><span aria-hidden="true" className="h-4 w-4 rounded-full border-2 border-current border-r-transparent motion-safe:animate-spin" />생성 중</span> : "새 브리핑 생성 +"}</button>
+        </div>
+      </div>
+      <div role="status" aria-live="polite" className="text-sm leading-7 text-[var(--muted)]">
+        {operation === "create" ? "브리핑 생성 요청 중입니다. 기존 리포트는 유지되며 완료될 때까지 다른 요청은 제한됩니다." : operation ? "브리핑을 조회하는 중입니다." : notice}
+      </div>
+      {generationUncertain && notice !== GENERATION_UNCERTAIN && <p className="mt-2 text-sm leading-7 text-[var(--warning)]">{GENERATION_UNCERTAIN}</p>}
+      {archiveOpen && <section className="mt-5 rounded-[16px] border border-[#cbd3dd] bg-white p-6" aria-label="브리핑 이력">
+        <p className="fin-label">BRIEFING ARCHIVE</p>
+        <h2 className="mt-3 text-2xl font-semibold">시장의 흐름을 기록하다.</h2>
+        <p className="mt-2 text-xs text-[var(--muted)]">최근 저장 기록 최대 100개</p>
+        {history === null ? <p className="mt-4 text-sm">{operation === "history" ? "이력을 불러오는 중입니다." : "이력을 확인하지 못했습니다."}</p> : history.length === 0 ? <p className="mt-4 text-sm">저장된 브리핑이 없습니다.</p> : <ul className="mt-4 max-h-[420px] overflow-y-auto pr-3 [scrollbar-width:thin] [scrollbar-color:#aebbc7_#f4f6f8] divide-y divide-[#d7dee7]">
+          {history.map((item) => <li key={item.id} className="flex flex-wrap items-center justify-between gap-3 py-4"><div><p className="font-semibold">Briefing #{item.id}{briefing?.id === item.id ? " · 현재 표시" : ""}</p><p className="mt-1 text-xs text-[var(--muted)]">{briefingDate(item.created_at).toLocaleString("ko-KR", { timeZone: "Asia/Seoul" })}</p></div><button type="button" disabled={operation !== null} onClick={() => void runOperation("detail", item.id)} className="bg-transparent text-sm font-semibold hover:underline disabled:opacity-40">리포트 보기 →</button></li>)}
+        </ul>}
+        <button type="button" disabled={operation !== null} onClick={() => void runOperation("history")} className="mt-4 bg-transparent text-sm hover:underline disabled:opacity-40">이력 새로고침 ↻</button>
+      </section>}
+    </div>
+  );
 
   if (loading) {
     return (
@@ -631,23 +321,23 @@ export default function BriefingPage() {
 
   if (!briefing) {
     return (
-      <main className="flex min-h-screen items-center justify-center bg-white text-[var(--foreground)]">
-        <p className="text-[14px] text-[var(--muted)]">
-          표시할 브리핑 데이터가 없습니다.
-        </p>
+      <main className="min-h-screen bg-white text-[var(--foreground)]">
+        <div className="fin-container pt-12"><Link href="/" className="text-2xl font-semibold">FinSight</Link>{controls}<p className="py-16 text-center text-sm text-[var(--muted)]">표시할 브리핑 데이터가 없습니다. 새 브리핑을 생성할 수 있습니다.</p></div>
       </main>
     );
   }
 
-  const createdAt = new Date(briefing.created_at);
+  const createdAt = briefingDate(briefing.created_at);
 
   const formattedDate = new Intl.DateTimeFormat("ko-KR", {
+    timeZone: "Asia/Seoul",
     year: "numeric",
     month: "long",
     day: "numeric",
   }).format(createdAt);
 
   const formattedTime = new Intl.DateTimeFormat("ko-KR", {
+    timeZone: "Asia/Seoul",
     hour: "2-digit",
     minute: "2-digit",
     hour12: false,
@@ -657,30 +347,32 @@ export default function BriefingPage() {
   const hasMoreNews = visibleNewsCount < briefing.news_data.length;
   const isNewsExpanded =
     briefing.news_data.length > NEWS_BATCH_SIZE && !hasMoreNews;
-  const macroFlows = extractMacroFlows(briefing.macro_analysis);
-  const macroOverview =
-    extractSectionSummary(briefing.macro_analysis, "[Macro Agent 종합]") ||
-    "Macro Agent의 상세 분석에서 오늘 시장의 주요 흐름을 확인할 수 있습니다.";
-  const sectorDistribution = extractSectorDistribution(
-    briefing.sector_analysis,
-    briefing.market_data,
-  );
-  const interestStocks = extractInterestStocks(
-    briefing.interest_analysis,
-    briefing.market_data,
-  );
+  const view = buildOverview(briefing);
+  const orchestration = buildOrchestration(briefing);
+  const decisionView = buildDecision(briefing);
+  const { macroFlows, macroOverview } = view;
+  const sectorDistribution = sectorGroups(briefing);
+  const interestStocks = getInterestStocks(briefing);
+  const overallTone = toneClasses(view.overall.tone);
+  const summarySignals = [
+    { label: "Macro", value: view.agents[0].label, tone: view.agents[0].tone, description: view.macroHeadline },
+    { label: "Sector", value: view.agents[1].label, tone: view.agents[1].tone, description: sectorDistribution === null ? "구조화 분류 정보 없음" : sectorDistribution.map(g => `${g.title} ${g.stocks.length}개`).join(" · ") },
+    { label: "Interest", value: view.agents[2].label, tone: view.agents[2].tone, description: interestStocks === null ? "구조화 관심 종목 정보 없음" : `표시 가능한 관심 종목 ${interestStocks.length}개` },
+  ];
+
+  const totalNewsCount = briefing.news_data.length;
 
   function handleNewsToggle() {
     if (hasMoreNews) {
       const firstNewItemIndex = visibleNewsCount;
 
       setVisibleNewsCount((currentCount) =>
-        Math.min(currentCount + NEWS_BATCH_SIZE, briefing.news_data.length),
+        Math.min(currentCount + NEWS_BATCH_SIZE, totalNewsCount),
       );
 
       window.setTimeout(() => {
         newsItemRefs.current[firstNewItemIndex]?.scrollIntoView({
-          behavior: "smooth",
+          behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
           block: "start",
         });
       }, 120);
@@ -692,7 +384,7 @@ export default function BriefingPage() {
 
     window.setTimeout(() => {
       newsSectionRef.current?.scrollIntoView({
-        behavior: "smooth",
+        behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
         block: "start",
       });
     }, 120);
@@ -702,13 +394,13 @@ export default function BriefingPage() {
     <main className="min-h-screen bg-white text-[var(--foreground)]">
       <header className="sticky top-0 z-50 border-b border-[#d1d8e1] bg-white/95 shadow-[0_1px_12px_rgba(15,23,42,0.035)] backdrop-blur-xl">
         <div className="fin-container flex h-[76px] items-center justify-between">
-          <a
+          <Link
             href="/?opening=1"
             className="text-[25px] font-semibold tracking-[-0.055em]"
             aria-label="FinSight 오프닝과 랜딩 페이지로 이동"
           >
             FinSight
-          </a>
+          </Link>
 
           <nav className="hidden items-center gap-9 text-[14px] font-medium text-[var(--muted)] md:flex">
             <a
@@ -741,9 +433,9 @@ export default function BriefingPage() {
           </nav>
 
           <div className="flex items-center gap-5">
-            <span className="hidden items-center gap-2 text-[11px] font-semibold text-[var(--positive)] sm:flex">
-              <span className="h-2 w-2 rounded-full bg-[var(--positive)]" />
-              ANALYSIS COMPLETE
+            <span className={`hidden items-center gap-2 text-[11px] font-semibold sm:flex ${overallTone.text}`}>
+              <span className={`h-2 w-2 rounded-full ${overallTone.dot}`} />
+              {view.overall.label}
             </span>
 
             <a
@@ -765,18 +457,20 @@ export default function BriefingPage() {
         </div>
       </header>
 
+      <div className="fin-container">{controls}</div>
+
       <section
         id="overview"
         className="fin-container pt-14 pb-12 md:pt-20 md:pb-16"
       >
-        <div className="grid gap-12 border-b border-[#c9d1db] pb-14 lg:grid-cols-[1.2fr_0.8fr] lg:items-end">
+        <div className="grid gap-12 border-b border-[#c9d1db] pb-14 lg:grid-cols-[minmax(0,1.2fr)_minmax(0,0.8fr)] lg:items-end">
           <div>
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-[12px] font-medium text-[var(--muted)]">
               <span>{formattedDate}</span>
 
               <span className="hidden h-3 w-px bg-[#c9d1db] sm:block" />
 
-              <span>Morning Briefing</span>
+              <span>Briefing #{briefing.id}</span>
 
               <span className="hidden h-3 w-px bg-[#c9d1db] sm:block" />
 
@@ -786,7 +480,7 @@ export default function BriefingPage() {
             </div>
 
             <h1 className="mt-7 max-w-4xl text-[clamp(3rem,6vw,6.2rem)] leading-[0.98] font-semibold tracking-[-0.07em]">
-              오늘 시장을
+              {historical ? "그날의 시장을" : "오늘 시장을"}
               <br />
               한 번에 읽는
               <br />
@@ -794,7 +488,7 @@ export default function BriefingPage() {
             </h1>
 
             <p className="mt-8 max-w-2xl break-keep text-[16px] leading-8 text-[var(--muted)]">
-              뉴스와 시장 데이터를 분석해 오늘 확인해야 할 흐름, 종목 분류,
+              뉴스와 시장 데이터를 분석해 수집 시점의 흐름, 종목 분류,
               관심 종목과 근거를 하나의 순서로 정리했습니다.
             </p>
           </div>
@@ -802,17 +496,17 @@ export default function BriefingPage() {
           <aside className="rounded-[16px] border border-[#cbd3dd] bg-[#f7f9fb] p-6 shadow-[0_10px_32px_rgba(15,23,42,0.05)] sm:p-8">
             <div className="flex items-center justify-between border-b border-[#d5dce5] pb-5">
               <div>
-                <p className="text-[11px] font-semibold tracking-[0.13em] text-[var(--muted-light)] uppercase">
-                  Current Brief
+                <p className="text-[11px] font-semibold tracking-[0.13em] text-[var(--muted)] uppercase">
+                  {historical ? "Archived Brief" : "Current Brief"}
                 </p>
 
                 <p className="mt-2 text-[17px] font-semibold">
-                  오전 시장 분석 완료
+                  {view.overall.title}
                 </p>
               </div>
 
-              <span className="rounded-full border border-[#cce4da] bg-[var(--positive-soft)] px-3 py-1.5 text-[10px] font-semibold text-[var(--positive)]">
-                COMPLETE
+              <span className={`rounded-full border px-3 py-1.5 text-[10px] font-semibold ${overallTone.border} ${overallTone.background} ${overallTone.text}`}>
+                {view.overall.label}
               </span>
             </div>
 
@@ -820,11 +514,11 @@ export default function BriefingPage() {
               {[
                 ["News", String(briefing.news_data.length).padStart(2, "0")],
                 ["Stocks", String(briefing.market_data.length).padStart(2, "0")],
-                ["Agents", "04"],
-                ["Focus", "05"],
+                ["분석 성공", view.knownCount ? `${view.successCount}/4` : "—"],
+                ["Focus", interestStocks === null ? "—" : String(interestStocks.length).padStart(2, "0")],
               ].map(([label, value]) => (
                 <div key={label} className="bg-white p-5">
-                  <dt className="text-[10px] font-semibold tracking-[0.12em] text-[var(--muted-light)] uppercase">
+                  <dt className="text-[10px] font-semibold tracking-[0.12em] text-[var(--muted)] uppercase">
                     {label}
                   </dt>
 
@@ -845,35 +539,32 @@ export default function BriefingPage() {
         <div ref={summaryRef} className="fin-container scroll-mt-24 py-16 md:py-24">
           <SectionHeading
             label="Summary Agent"
-            title="오늘의 AI 브리핑"
-            description="각 Agent의 분석 결과를 바탕으로 오늘 시장에서 먼저 확인해야 할 내용을 정리했습니다."
+            title={historical ? "저장된 AI 브리핑" : "오늘의 AI 브리핑"}
+            description="각 Agent의 분석 결과를 바탕으로 해당 브리핑의 주요 내용을 정리했습니다."
           />
 
           <div className="mt-12 overflow-hidden rounded-[18px] border border-[#cbd3dd] bg-white shadow-[0_12px_38px_rgba(15,23,42,0.055)]">
-            <div className="grid lg:grid-cols-[0.9fr_1.1fr]">
+            <div className="grid lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]">
               <article className="px-7 py-10 sm:px-9 lg:border-r lg:border-[#d1d8e1] lg:px-10 lg:py-12">
-                <p className="text-[11px] font-semibold tracking-[0.12em] text-[var(--muted-light)] uppercase">
+                <p className="text-[11px] font-semibold tracking-[0.12em] text-[var(--muted)] uppercase">
                   Briefing Overview
                 </p>
 
                 <h3 className="mt-5 max-w-xl text-[30px] leading-[1.3] font-semibold tracking-[-0.04em] sm:text-[38px]">
-                  방향성보다 변동성 확인이 우선입니다.
+                  {view.summary.title}
                 </h3>
 
                 <p className="mt-6 max-w-xl break-keep text-[15px] leading-8 text-[var(--muted)]">
-                  시장 변동성이 확대된 가운데 AI 관련 기업 뉴스가
-                  증가했습니다. 강세 및 긍정 관찰 종목이 다수 확인됐지만 일부
-                  종목은 단기 하락 흐름이 이어지고 있습니다.
+                  {view.summary.body}
                 </p>
 
                 <div className="mt-9 border-t border-[#d6dde6] pt-6">
                   <p className="text-[11px] font-semibold tracking-[0.12em] text-[var(--primary)] uppercase">
-                    AI View
+                    Report Note
                   </p>
 
                   <p className="mt-3 max-w-xl break-keep text-[13px] leading-7 text-[var(--muted)]">
-                    단기 급등 종목을 추격하기보다 뉴스 근거와 중장기 수익률을
-                    함께 확인하는 접근이 필요합니다.
+                    {view.summary.note}
                   </p>
                 </div>
               </article>
@@ -882,18 +573,19 @@ export default function BriefingPage() {
                 {summarySignals.map((signal, index) => (
                   <article
                     key={signal.label}
-                    className="grid gap-5 py-8 sm:grid-cols-[42px_160px_1fr] sm:items-center"
+                    className="grid gap-5 py-8 sm:grid-cols-[32px_minmax(100px,0.8fr)_minmax(0,1fr)] sm:items-center"
                   >
                     <span className="fin-tabular text-[12px] font-semibold text-[var(--primary)]">
                       {String(index + 1).padStart(2, "0")}
                     </span>
 
                     <div>
-                      <p className="text-[11px] font-semibold tracking-[0.1em] text-[var(--muted-light)] uppercase">
+                      <p className="text-[11px] font-semibold tracking-[0.1em] text-[var(--muted)] uppercase">
                         {signal.label}
                       </p>
 
-                      <h3 className="mt-2 text-[19px] font-semibold tracking-[-0.025em]">
+                      <h3 className={`mt-2 flex items-center gap-2 text-[19px] font-semibold tracking-[-0.025em] ${toneClasses(signal.tone).text}`}>
+                        <span aria-hidden="true" className={`h-2 w-2 rounded-full ${toneClasses(signal.tone).dot}`} />
                         {signal.value}
                       </h3>
                     </div>
@@ -911,14 +603,14 @@ export default function BriefingPage() {
           {isSummaryExpanded && (
             <div ref={summaryDetailRef} className="scroll-mt-24 mt-8 overflow-hidden rounded-[18px] border border-[#cbd3dd] bg-white shadow-[0_12px_38px_rgba(15,23,42,0.055)]">
               <div className="border-b border-[#d7dee7] bg-[#f7f9fb] px-7 py-5 sm:px-9">
-                <p className="text-[11px] font-semibold tracking-[0.12em] text-[var(--muted-light)] uppercase">
+                <p className="text-[11px] font-semibold tracking-[0.12em] text-[var(--muted)] uppercase">
                   Detailed Analysis
                 </p>
                 <h3 className="mt-2 text-[22px] font-semibold tracking-[-0.03em]">
                   Summary Agent Report
                 </h3>
               </div>
-              <div className="whitespace-pre-line break-keep px-7 py-8 text-[15px] leading-8 text-[var(--foreground)] sm:px-9">
+              <div className="whitespace-pre-line break-keep [overflow-wrap:anywhere] px-7 py-8 text-[15px] leading-8 text-[var(--foreground)] sm:px-9">
                 {briefing.ai_summary}
               </div>
             </div>
@@ -937,8 +629,9 @@ export default function BriefingPage() {
               }
               aria-label={isSummaryExpanded ? "Summary Report 접기" : "Summary Report 펼치기"}
               aria-expanded={isSummaryExpanded}
-              className="group flex h-12 w-12 items-center justify-center rounded-full border border-[#d2d9e3] bg-white shadow-[0_14px_36px_rgba(15,23,42,0.14)] transition-all duration-300 hover:-translate-y-1 hover:shadow-[0_18px_45px_rgba(15,23,42,0.18)]"
+              className="group inline-flex min-h-11 items-center gap-2 bg-transparent px-2 text-sm font-semibold text-[var(--primary)] hover:underline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--primary)]"
             >
+              {isSummaryExpanded ? "Summary Report 접기" : "Summary Report 펼쳐보기"}
               <span
                 aria-hidden="true"
                 className={`text-[20px] font-bold text-black transition-transform duration-300 ${
@@ -949,32 +642,26 @@ export default function BriefingPage() {
               </span>
             </button>
           </div>
-
-          <p className="mt-3 text-center text-[11px] font-medium text-[var(--muted-light)]">
-            {isSummaryExpanded
-              ? "전체 Summary Report 표시 중 · 버튼을 누르면 접힙니다"
-              : "Summary Report 펼쳐보기"}
-          </p>
         </div>
       </section>
 
       <section className="bg-[#fcfcfd]">
         <div className="fin-container pt-16 pb-16 md:pt-20">
-          <div className="grid items-start gap-14 border-b border-[#c9d1db] pb-16 lg:grid-cols-[1.05fr_0.95fr]">
+          <div className="grid items-start gap-14 border-b border-[#c9d1db] pb-16 lg:grid-cols-[minmax(0,1.05fr)_minmax(0,0.95fr)]">
             <article ref={macroRef} className="scroll-mt-24">
               <p className="text-[11px] font-semibold tracking-[0.15em] text-[var(--primary)] uppercase">
                 Macro Agent
               </p>
 
               <h2 className="mt-3 max-w-3xl text-[clamp(2rem,4vw,3.8rem)] leading-[1.08] font-semibold tracking-[-0.055em]">
-                오늘 시장에서 확인된
+                시장을 움직이는
                 <br />
-                핵심 흐름입니다.
+                주요 흐름.
               </h2>
 
               <div className="mt-10 overflow-hidden rounded-[16px] border border-[#cbd3dd] bg-white shadow-[0_10px_32px_rgba(15,23,42,0.045)]">
                 <div className="border-b border-[#d7dee7] bg-[#f7f9fb] px-7 py-5">
-                  <p className="text-[11px] font-semibold tracking-[0.12em] text-[var(--muted-light)] uppercase">
+                  <p className="text-[11px] font-semibold tracking-[0.12em] text-[var(--muted)] uppercase">
                     AI Analysis
                   </p>
 
@@ -986,17 +673,17 @@ export default function BriefingPage() {
                 <div className="px-7 py-8">
                   <div className="grid gap-7">
                     <div>
-                      <p className="text-[11px] font-semibold tracking-[0.1em] text-[var(--muted-light)] uppercase">
+                      <p className="text-[11px] font-semibold tracking-[0.1em] text-[var(--muted)] uppercase">
                         핵심 흐름
                       </p>
                       <p className="mt-3 text-[19px] font-semibold tracking-[-0.025em]">
-                        {macroFlows[0] ?? "오늘 시장의 주요 흐름을 확인했습니다."}
+                        {view.macroHeadline}
                       </p>
                     </div>
 
                     {macroFlows[1] && (
                       <div className="border-t border-[#d7dee7] pt-7">
-                        <p className="text-[11px] font-semibold tracking-[0.1em] text-[var(--muted-light)] uppercase">
+                        <p className="text-[11px] font-semibold tracking-[0.1em] text-[var(--muted)] uppercase">
                           추가 흐름
                         </p>
                         <p className="mt-3 text-[17px] font-semibold tracking-[-0.02em]">
@@ -1007,7 +694,7 @@ export default function BriefingPage() {
 
                     <div className="border-t border-[#d7dee7] pt-7">
                       <p className="text-[11px] font-semibold tracking-[0.12em] text-[var(--primary)] uppercase">
-                        AI View
+                        Report Note
                       </p>
                       <p className="mt-3 break-keep text-[14px] leading-7 text-[var(--muted)]">
                         {macroOverview}
@@ -1017,10 +704,10 @@ export default function BriefingPage() {
 
                   {isMacroExpanded && (
                     <div ref={macroDetailRef} className="scroll-mt-24 mt-8 border-t border-[#d7dee7] pt-8">
-                      <p className="mb-5 text-[11px] font-semibold tracking-[0.12em] text-[var(--muted-light)] uppercase">
+                      <p className="mb-5 text-[11px] font-semibold tracking-[0.12em] text-[var(--muted)] uppercase">
                         Detailed Analysis
                       </p>
-                      <div className="whitespace-pre-line break-keep text-[15px] leading-8 text-[var(--foreground)]">
+                      <div className="whitespace-pre-line break-keep [overflow-wrap:anywhere] text-[15px] leading-8 text-[var(--foreground)]">
                         {briefing.macro_analysis}
                       </div>
                     </div>
@@ -1041,8 +728,9 @@ export default function BriefingPage() {
                   }
                   aria-label={isMacroExpanded ? "Macro Report 접기" : "Macro Report 펼치기"}
                   aria-expanded={isMacroExpanded}
-                  className="group flex h-12 w-12 items-center justify-center rounded-full border border-[#d2d9e3] bg-white shadow-[0_14px_36px_rgba(15,23,42,0.14)] transition-all duration-300 hover:-translate-y-1 hover:shadow-[0_18px_45px_rgba(15,23,42,0.18)]"
+                  className="group inline-flex min-h-11 items-center gap-2 bg-transparent px-2 text-sm font-semibold text-[var(--primary)] hover:underline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--primary)]"
                 >
+              {isMacroExpanded ? "Macro Report 접기" : "Macro Report 펼쳐보기"}
                   <span
                     aria-hidden="true"
                     className={`text-[20px] font-bold text-black transition-transform duration-300 ${
@@ -1053,12 +741,6 @@ export default function BriefingPage() {
                   </span>
                 </button>
               </div>
-
-              <p className="mt-3 text-center text-[11px] font-medium text-[var(--muted-light)]">
-                {isMacroExpanded
-                  ? "전체 Macro Report 표시 중 · 버튼을 누르면 접힙니다"
-                  : "Macro Report 펼쳐보기"}
-              </p>
             </article>
 
             <aside>
@@ -1073,8 +755,8 @@ export default function BriefingPage() {
                   </h3>
                 </div>
 
-                <span className="text-[11px] font-semibold text-[var(--positive)]">
-                  4 / 4 완료
+                <span className={`text-[11px] font-semibold ${overallTone.text}`}>
+                  {view.knownCount ? `${view.successCount} / 4 성공` : "상태 미확인"}
                 </span>
               </div>
 
@@ -1101,9 +783,9 @@ export default function BriefingPage() {
                       </p>
                     </div>
 
-                    <span className="col-start-2 flex items-center gap-2 text-[10px] font-semibold text-[var(--positive)] sm:col-start-auto sm:justify-self-end">
-                      <span className="h-1.5 w-1.5 rounded-full bg-[var(--positive)]" />
-                      COMPLETE
+                    <span className={`col-start-2 flex items-center gap-2 text-[10px] font-semibold sm:col-start-auto sm:justify-self-end ${toneClasses(view.agents[index].tone).text}`}>
+                      <span className={`h-1.5 w-1.5 rounded-full ${toneClasses(view.agents[index].tone).dot}`} />
+                      {view.agents[index].label}
                     </span>
 
                     {index < agentSteps.length - 1 && (
@@ -1113,6 +795,44 @@ export default function BriefingPage() {
                 ))}
               </ol>
             </aside>
+          </div>
+        </div>
+      </section>
+
+
+      <section id="orchestration" className="fin-container scroll-mt-24 py-16 md:py-24">
+        <SectionHeading label="Supervisor Orchestration" title="분석을 이끄는 판단의 흐름." description="저장된 라우팅 기록과 통합 검증 결과를 확인합니다. 실시간 실행 화면이 아닙니다." />
+        <div className="mt-10 grid gap-6 lg:grid-cols-[minmax(0,1.2fr)_minmax(0,0.8fr)]">
+          <article className="rounded-[16px] border border-[#cbd3dd] bg-white p-6 md:p-8">
+            <p className="fin-label">ROUTING HISTORY</p>
+            <h3 className="mt-3 text-xl font-semibold">Supervisor 선택 기록</h3>
+            <p className="mt-3 text-sm leading-6 text-[var(--muted)]">기록 순서대로 표시합니다. 각 선택의 성공 여부나 소요 시간은 기록되지 않습니다.</p>
+            {orchestration.routes?.length ? <ol className="mt-6 divide-y divide-[#d7dee7]">
+              {orchestration.routes.map((route, index) => <li key={index} className="grid grid-cols-[32px_1fr] gap-3 py-5">
+                <span className="fin-tabular text-sm text-[var(--primary)]">{String(index + 1).padStart(2, "0")}</span>
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="font-semibold capitalize">{route.agent} Agent</h4>
+                    <span className={`text-xs font-semibold ${route.source === "fallback" ? "text-[var(--warning)]" : "text-[var(--primary)]"}`}>{route.source.toUpperCase()}</span>
+                  </div>
+                  <p className="mt-2 text-sm text-[var(--muted)]">{route.attempt === null ? "시도 번호 해당 없음" : `${route.attempt}차 선택${route.attempt > 1 ? " · 재선택" : ""}`} · {route.reason}</p>
+                </div>
+              </li>)}
+            </ol> : <p className="mt-6 text-sm text-[var(--muted)]">확인 가능한 라우팅 기록이 없습니다.</p>}
+            <p className="mt-4 text-xs leading-6 text-[var(--muted)]">SYSTEM: 시스템 규칙 · LLM: 모델 판단 · FALLBACK: 대체 라우팅. 라우팅 출처는 Agent의 최종 분석 상태와 다릅니다.</p>
+          </article>
+          <div className="space-y-6">
+            <article className="rounded-[16px] border border-[#cbd3dd] bg-white p-6 md:p-8">
+              <p className="fin-label">AGENT ATTEMPTS</p>
+              <h3 className="mt-3 text-xl font-semibold">저장된 선택 횟수</h3>
+              <div className="mt-6 divide-y divide-[#d7dee7]">{orchestration.agentAttempts.map(row => <div key={row.agent} className="flex items-center justify-between py-4"><span className="capitalize">{row.agent} Agent</span><span className="fin-tabular font-semibold">{row.count === null ? "미확인" : `${row.count}회`}</span></div>)}</div>
+            </article>
+            <article className="rounded-[16px] border border-[#cbd3dd] bg-white p-6 md:p-8">
+              <p className="fin-label">CROSS VALIDATION</p>
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-3"><h3 className="text-xl font-semibold">통합 수집 검증</h3><span className={`text-xs font-semibold ${toneClasses(orchestration.crossState === "success" ? "positive" : orchestration.crossState === "error" ? "negative" : "neutral").text}`}>{orchestration.crossState.toUpperCase()}</span></div>
+              <dl className="mt-6 space-y-3 text-sm"><div className="flex flex-wrap justify-between gap-2"><dt>Market 거래일</dt><dd>{orchestration.marketDate ?? "미확인"}</dd></div><div className="flex flex-wrap justify-between gap-2"><dt>Interest 거래일</dt><dd>{orchestration.interestDate ?? "미확인"}</dd></div></dl>
+              {orchestration.issues?.length ? <ul className="mt-5 space-y-2 border-t border-[#d7dee7] pt-5 text-sm text-[var(--warning)]">{orchestration.issues.map((issue, index) => <li key={index}>{issue}</li>)}</ul> : <p className="mt-5 text-sm text-[var(--muted)]">{orchestration.crossState === "success" ? "저장된 통합 검증을 통과했습니다." : "검증 상세 정보가 없거나 확인되지 않았습니다."}</p>}
+            </article>
           </div>
         </div>
       </section>
@@ -1128,8 +848,10 @@ export default function BriefingPage() {
           description="1개월·3개월·1년 수익률을 반영한 모멘텀 점수를 기준으로 종목 흐름을 분류했습니다."
         />
 
-        <div className="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          {sectorDistribution.map((group) => {
+        {view.agents[1].state === "partial" && <p className="mt-5 text-[13px] text-[var(--warning)]">일부 데이터만 분석되었습니다.</p>}
+        {sectorDistribution === null && <p className="mt-10 rounded-[16px] border border-[#cbd3dd] bg-[#f7f9fb] p-6 text-[14px] text-[var(--muted)]">구조화된 분류 정보가 없습니다. 저장된 상세 리포트를 확인하세요.</p>}
+        <div className="mt-10 grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
+          {sectorDistribution?.map((group) => {
             const tone = toneClasses(group.tone);
 
             return (
@@ -1174,14 +896,14 @@ export default function BriefingPage() {
         {isSectorExpanded && (
           <div ref={sectorDetailRef} className="scroll-mt-24 mt-8 overflow-hidden rounded-[16px] border border-[#cbd3dd] bg-white shadow-[0_10px_32px_rgba(15,23,42,0.045)]">
             <div className="border-b border-[#d7dee7] bg-[#f7f9fb] px-7 py-5">
-              <p className="text-[11px] font-semibold tracking-[0.12em] text-[var(--muted-light)] uppercase">
+              <p className="text-[11px] font-semibold tracking-[0.12em] text-[var(--muted)] uppercase">
                 Detailed Analysis
               </p>
               <h3 className="mt-2 text-[22px] font-semibold tracking-[-0.03em]">
                 Sector Agent Report
               </h3>
             </div>
-            <div className="whitespace-pre-line break-keep px-7 py-8 text-[15px] leading-8 text-[var(--foreground)]">
+            <div className="whitespace-pre-line break-keep [overflow-wrap:anywhere] px-7 py-8 text-[15px] leading-8 text-[var(--foreground)]">
               {briefing.sector_analysis}
             </div>
           </div>
@@ -1200,8 +922,9 @@ export default function BriefingPage() {
             }
             aria-label={isSectorExpanded ? "Sector Report 접기" : "Sector Report 펼치기"}
             aria-expanded={isSectorExpanded}
-            className="group flex h-12 w-12 items-center justify-center rounded-full border border-[#d2d9e3] bg-white shadow-[0_14px_36px_rgba(15,23,42,0.14)] transition-all duration-300 hover:-translate-y-1 hover:shadow-[0_18px_45px_rgba(15,23,42,0.18)]"
+            className="group inline-flex min-h-11 items-center gap-2 bg-transparent px-2 text-sm font-semibold text-[var(--primary)] hover:underline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--primary)]"
           >
+              {isSectorExpanded ? "Sector Report 접기" : "Sector Report 펼쳐보기"}
             <span
               aria-hidden="true"
               className={`text-[20px] font-bold text-black transition-transform duration-300 ${
@@ -1212,12 +935,6 @@ export default function BriefingPage() {
             </span>
           </button>
         </div>
-
-        <p className="mt-3 text-center text-[11px] font-medium text-[var(--muted-light)]">
-          {isSectorExpanded
-            ? "전체 Sector Report 표시 중 · 버튼을 누르면 접힙니다"
-            : "Sector Report 펼쳐보기"}
-        </p>
       </section>
 
       <section
@@ -1230,32 +947,31 @@ export default function BriefingPage() {
         >
           <SectionHeading
             label="Interest Agent"
-            title="오늘의 관심 종목"
-            description="급등률과 뉴스 언급을 기준으로 오늘 우선 확인할 종목을 정리했습니다."
+            title={historical ? "당시의 관심 종목" : "오늘의 관심 종목"}
+            description="급등률과 뉴스 언급을 기준으로 수집 시점의 관심 종목을 정리했습니다."
           />
 
+          {view.agents[2].state === "partial" && <p className="mt-5 text-[13px] text-[var(--warning)]">일부 데이터만 분석되었습니다.</p>}
           <div className="mt-10 overflow-hidden rounded-[16px] border border-[#cbd3dd] bg-white shadow-[0_10px_32px_rgba(15,23,42,0.045)]">
-            <div className="hidden grid-cols-[70px_1.1fr_0.8fr_0.7fr_0.8fr_120px_30px] gap-5 border-b border-[#cbd3dd] bg-[#f4f6f8] px-6 py-4 text-[11px] font-semibold tracking-[0.08em] text-[var(--muted-light)] uppercase md:grid">
+            <div className="hidden grid-cols-[56px_minmax(0,1.1fr)_minmax(0,0.8fr)_minmax(0,0.7fr)_minmax(0,0.8fr)_110px] gap-5 border-b border-[#cbd3dd] bg-[#f4f6f8] px-6 py-4 text-[11px] font-semibold tracking-[0.08em] text-[var(--muted)] uppercase lg:grid">
               <span>Rank</span>
               <span>종목</span>
               <span>현재가</span>
               <span>등락률</span>
               <span>유형</span>
-              <span>최근 흐름</span>
-              <span />
+              <span>관심도 점수</span>
             </div>
 
-            {interestStocks.length === 0 && (
+            {(!interestStocks || interestStocks.length === 0) && (
               <div className="px-6 py-12 text-center text-[14px] text-[var(--muted)]">
-                Interest Agent 분석에서 표시할 관심 종목을 찾지 못했습니다.
+                {interestStocks === null ? "구조화된 관심 종목 정보가 없습니다. 저장된 상세 리포트를 확인하세요." : "저장된 관심 종목이 없습니다."}
               </div>
             )}
 
-            {interestStocks.map((stock) => (
-              <a
+            {interestStocks?.map((stock) => (
+              <div
                 key={`${stock.ticker}-${stock.rank}`}
-                href={`/stocks/${stock.ticker}`}
-                className="group grid gap-5 border-b border-[#d7dee7] px-6 py-6 transition-colors last:border-b-0 hover:bg-[#f8fafc] md:grid-cols-[70px_1.1fr_0.8fr_0.7fr_0.8fr_120px_30px] md:items-center"
+                className="group grid min-w-0 grid-cols-2 gap-4 border-b border-[#d7dee7] px-4 py-6 sm:px-6 transition-colors last:border-b-0 hover:bg-[#f8fafc] lg:grid-cols-[56px_minmax(0,1.1fr)_minmax(0,0.8fr)_minmax(0,0.7fr)_minmax(0,0.8fr)_110px] lg:items-center"
               >
                 <span className="fin-tabular text-[13px] font-semibold text-[var(--primary)]">
                   {stock.rank}
@@ -1270,19 +986,20 @@ export default function BriefingPage() {
                 </div>
 
                 <p className="fin-tabular text-[14px] font-semibold">
-                  {stock.currentPrice}
+                  <span className="block text-xs font-normal text-[var(--muted)] lg:hidden">현재가</span>{stock.currentPrice}
+                  <span className="block mt-1 text-[11px] font-normal text-[var(--muted)]">{stock.priceDate ?? "거래일 미확인"}</span>
                 </p>
 
                 <p
                   className={`fin-tabular text-[15px] font-semibold ${
-                    stock.change < 0
+                    stock.change !== null && stock.change < 0
                       ? "text-[var(--negative)]"
-                      : stock.change > 0
+                      : stock.change !== null && stock.change > 0
                         ? "text-[var(--positive)]"
                         : "text-[var(--muted)]"
                   }`}
                 >
-                  {stock.changeLabel}
+                  <span className="block text-xs font-normal text-[var(--muted)] lg:hidden">등락률</span>{stock.changeLabel}
                 </p>
 
                 <div>
@@ -1291,32 +1008,34 @@ export default function BriefingPage() {
                   </span>
                 </div>
 
-                <MiniPriceChart points={stock.chart} trend={stock.change} />
-
-                <span className="text-[14px] text-[var(--muted-light)] transition-transform group-hover:translate-x-1">
-                  →
-                </span>
-              </a>
+                <div>
+                  <span className="block text-xs text-[var(--muted)] lg:hidden">관심도 점수</span><p className="fin-tabular text-[17px] font-semibold text-[var(--primary)]">{stock.score.toFixed(2)}</p>
+                  <p className="mt-1 text-[11px] text-[var(--muted)]">뉴스 {stock.newsCount}회</p>
+                </div>
+                {stock.newsEvidence.length > 0 && <details className="col-span-2 lg:col-span-6 border-t border-[#d7dee7] pt-3 text-[12px] text-[var(--muted)]">
+                  <summary className="cursor-pointer font-semibold text-[var(--primary)]">선정 근거 보기</summary>
+                  <ul className="mt-2 list-disc space-y-1 pl-5">{stock.newsEvidence.map((headline, index) => <li key={index}>{headline}</li>)}</ul>
+                </details>}
+              </div>
             ))}
           </div>
 
           <p className="mt-5 max-w-2xl break-keep text-[12px] leading-6 text-[var(--muted)]">
-            단기 급등 종목은 뉴스 근거와 거래 흐름을 함께 확인해야 하며,
-            등락률만을 근거로 판단하지 않는 것이 중요합니다.
+            관심도 점수는 백엔드가 산출한 참고 지표이며 주가 이력이나 투자 추천이 아닙니다.
           </p>
 
 
           {isInterestExpanded && (
             <div ref={interestDetailRef} className="scroll-mt-24 mt-8 overflow-hidden rounded-[16px] border border-[#cbd3dd] bg-white shadow-[0_10px_32px_rgba(15,23,42,0.045)]">
               <div className="border-b border-[#d7dee7] bg-[#f7f9fb] px-7 py-5">
-                <p className="text-[11px] font-semibold tracking-[0.12em] text-[var(--muted-light)] uppercase">
+                <p className="text-[11px] font-semibold tracking-[0.12em] text-[var(--muted)] uppercase">
                   Detailed Analysis
                 </p>
                 <h3 className="mt-2 text-[22px] font-semibold tracking-[-0.03em]">
                   Interest Agent Report
                 </h3>
               </div>
-              <div className="whitespace-pre-line break-keep px-7 py-8 text-[15px] leading-8 text-[var(--foreground)]">
+              <div className="whitespace-pre-line break-keep [overflow-wrap:anywhere] px-7 py-8 text-[15px] leading-8 text-[var(--foreground)]">
                 {briefing.interest_analysis}
               </div>
             </div>
@@ -1335,8 +1054,9 @@ export default function BriefingPage() {
               }
               aria-label={isInterestExpanded ? "Interest Report 접기" : "Interest Report 펼치기"}
               aria-expanded={isInterestExpanded}
-              className="group flex h-12 w-12 items-center justify-center rounded-full border border-[#d2d9e3] bg-white shadow-[0_14px_36px_rgba(15,23,42,0.14)] transition-all duration-300 hover:-translate-y-1 hover:shadow-[0_18px_45px_rgba(15,23,42,0.18)]"
+              className="group inline-flex min-h-11 items-center gap-2 bg-transparent px-2 text-sm font-semibold text-[var(--primary)] hover:underline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--primary)]"
             >
+              {isInterestExpanded ? "Interest Report 접기" : "Interest Report 펼쳐보기"}
               <span
                 aria-hidden="true"
                 className={`text-[20px] font-bold text-black transition-transform duration-300 ${
@@ -1347,12 +1067,42 @@ export default function BriefingPage() {
               </span>
             </button>
           </div>
+        </div>
+      </section>
 
-          <p className="mt-3 text-center text-[11px] font-medium text-[var(--muted-light)]">
-            {isInterestExpanded
-              ? "전체 Interest Report 표시 중 · 버튼을 누르면 접힙니다"
-              : "Interest Report 펼쳐보기"}
-          </p>
+      <section id="decision" className="fin-container scroll-mt-24 py-16 md:py-24">
+        <SectionHeading label="Decision Agent" title="분석에서 판단으로." description="저장된 판단 결과와 모의 거래 제안의 상태를 확인합니다." />
+        <div className="mt-10 grid gap-6 lg:grid-cols-[minmax(0,1.2fr)_minmax(0,0.8fr)]">
+          <article className="min-w-0 rounded-[16px] border border-[#cbd3dd] bg-white p-6 md:p-8">
+            <p className="fin-label">DECISION RESULT</p>
+            <h3 className="mt-4 text-[32px] font-semibold tracking-[-0.04em] text-[var(--primary)]">{decisionView.decision?.action.replaceAll("_", " ") ?? "UNKNOWN"}</h3>
+            <p className="mt-3 text-sm text-[var(--muted)]">{decisionView.decision ? { HOLD: "관찰 유지", RESEARCH: "기존 데이터 추가 확인", PROPOSE_TRADE: "모의 거래 제안 판단", NO_ACTION: "추가 행동 없음" }[decisionView.decision.action] : "확인 가능한 판단 기록이 없습니다."}</p>
+            {decisionView.decision && <div className="mt-6 border-t border-[#d7dee7] pt-6">
+              <p className="fin-label">DECISION REASON</p>
+              <p className="mt-3 whitespace-pre-wrap break-words text-sm leading-7 text-[var(--foreground-soft)]">{decisionView.decision.reason}</p>
+            </div>}
+            {decisionView.decision?.action === "RESEARCH" && <div className="mt-6 border-t border-[#d7dee7] pt-6">
+              <p className="fin-label">RESEARCH RESULT</p>
+              {decisionView.research ? <><p className="mt-3 text-sm leading-7">기존 수집 데이터의 존재 여부를 재확인했습니다. 신규 외부 조사는 수행하지 않았습니다.</p><p className="mt-3 text-sm text-[var(--muted)]">뉴스 {decisionView.research.news}건 · 시장 {decisionView.research.market}개 · 관심 후보 {decisionView.research.interest}개</p></> : <p className="mt-3 text-sm text-[var(--muted)]">추가 확인 결과 미확인</p>}
+            </div>}
+          </article>
+          <article className="min-w-0 rounded-[16px] border border-[#cbd3dd] bg-white p-6 md:p-8">
+            <p className="fin-label">HUMAN-IN-THE-LOOP</p>
+            <h3 className="mt-3 text-xl font-semibold">거래 실행 통제</h3>
+            <dl className="mt-6 divide-y divide-[#d7dee7] text-sm">
+              <div className="flex flex-wrap justify-between gap-2 py-4"><dt>거래 제안</dt><dd className="font-semibold">{{awaiting_approval: "승인 대기", rejected: "재검증 거절", none: "없음", unknown: "미확인"}[decisionView.proposalState]}</dd></div>
+              <div className="flex flex-wrap justify-between gap-2 py-4"><dt>사용자 승인</dt><dd>{decisionView.proposalState === "awaiting_approval" ? "대기 · 승인 기능 미연결" : decisionView.proposalState === "none" || decisionView.proposalState === "rejected" ? "해당 없음" : "미확인"}</dd></div>
+              <div className="flex flex-wrap justify-between gap-2 py-4"><dt>자동 거래 실행</dt><dd>허용하지 않음</dd></div>
+              <div className="flex flex-wrap justify-between gap-2 py-4"><dt>저장된 제안 실행 상태</dt><dd>{decisionView.proposal ? "미실행" : "해당 없음 / 미확인"}</dd></div>
+            </dl>
+            {decisionView.proposal && <div className="mt-4 border-t border-[#d7dee7] pt-5">
+              <p className="font-semibold text-[var(--primary)]">{decisionView.proposal.ticker} · {decisionView.proposal.side === "BUY" ? "매수" : "매도"} 제안</p>
+              <p className="mt-2 text-sm text-[var(--muted)]">수량 미정</p>
+              <p className="mt-3 break-words text-sm leading-7">{decisionView.proposal.evidence[0]}</p>
+            </div>}
+            {decisionView.rejectionReason && <p className="mt-4 break-words text-sm leading-7 text-[var(--warning)]">{decisionView.rejectionReason}</p>}
+            <p className="mt-5 border-t border-[#d7dee7] pt-5 text-xs leading-6 text-[var(--muted)]">모든 매수·매도에는 사용자의 명시적 승인이 필요합니다. 현재는 저장된 제안의 조회만 지원하며 승인 및 주문 실행 기능은 연결되지 않았습니다.</p>
+          </article>
         </div>
       </section>
 
@@ -1400,7 +1150,7 @@ export default function BriefingPage() {
                     rel="noopener noreferrer"
                     className="group grid scroll-mt-[92px] gap-4 border-b border-[#d7dee7] py-7 last:border-b-0 sm:grid-cols-[66px_76px_1fr_90px_24px] sm:items-center"
                   >
-                    <span className="fin-tabular text-[12px] font-semibold text-[var(--muted-light)]">
+                    <span className="fin-tabular text-[12px] font-semibold text-[var(--muted)]">
                       {String(index + 1).padStart(2, "0")}
                     </span>
 
@@ -1416,7 +1166,7 @@ export default function BriefingPage() {
                       {sourceName}
                     </span>
 
-                    <span className="text-[15px] text-[var(--muted-light)] transition-transform group-hover:translate-x-1">
+                    <span className="text-[15px] text-[var(--muted)] transition-transform group-hover:translate-x-1">
                       ↗
                     </span>
                   </a>
@@ -1436,8 +1186,9 @@ export default function BriefingPage() {
                         : "뉴스 목록 처음 상태로 접기"
                     }
                     aria-expanded={isNewsExpanded}
-                    className="group flex h-12 w-12 items-center justify-center rounded-full border border-[#d2d9e3] bg-white shadow-[0_14px_36px_rgba(15,23,42,0.14)] transition-all duration-300 hover:-translate-y-1 hover:shadow-[0_18px_45px_rgba(15,23,42,0.18)]"
+                    className="group inline-flex min-h-11 items-center gap-2 bg-transparent px-2 text-sm font-semibold text-[var(--primary)] hover:underline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--primary)]"
                   >
+                    {hasMoreNews ? "뉴스 더 보기" : "뉴스 접기"}
                     <span
                       aria-hidden="true"
                       className={`text-[20px] font-bold text-black transition-transform duration-300 ${
@@ -1449,7 +1200,7 @@ export default function BriefingPage() {
                   </button>
                 </div>
 
-                <p className="mt-3 text-center text-[11px] font-medium text-[var(--muted-light)]">
+                <p className="mt-3 text-center text-[11px] font-medium text-[var(--muted)]">
                   {hasMoreNews
                     ? `${Math.min(
                         visibleNewsCount,
@@ -1507,7 +1258,7 @@ export default function BriefingPage() {
             </nav>
           </div>
 
-          <div className="flex flex-col justify-between gap-3 pt-6 text-[11px] leading-5 text-[var(--muted-light)] sm:flex-row">
+          <div className="flex flex-col justify-between gap-3 pt-6 text-[11px] leading-5 text-[var(--muted)] sm:flex-row">
             <p>© 2026 FinSight.</p>
 
             <p>

@@ -1,0 +1,16 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const { buildOrchestration } = await import(pathToFileURL(path.join(process.env.FINSIGHT_TEST_BUILD,"lib/briefing-orchestration.js")).href);
+const route = (agent, source, attempt) => ({agent, source, attempt, reason:"Agent 실행 경로 기록"});
+const fixture = () => ({metadata:{agent_attempts:{macro:2,sector:1,interest:1},routing_log:[route("macro","system",1),route("sector","system",1),route("interest","system",1),route("macro","system",2),route("summary","fallback",0)],cross_collection:{status:"error",market_price_date:"2026-12-07",interest_price_date:"2026-12-07",issues:["필수 Agent 상태 검증 실패"]},summary_status:"success"}});
+test("stored order and retry selection preserved",()=>{const v=buildOrchestration(fixture());assert.deepEqual(v.routes.map(x=>x.agent),["macro","sector","interest","macro","summary"]);assert.equal(v.routes[3].attempt,2);});
+test("summary routing fallback is not agent outcome",()=>{const v=buildOrchestration(fixture());assert.equal(v.routes[4].source,"fallback");assert.equal(v.routes[4].attempt,null);assert.equal("status" in v.routes[4],false);});
+test("legacy has no invented attempts or history",()=>{const v=buildOrchestration({metadata:{}});assert.equal(v.routes,null);assert.equal(v.crossState,"unknown");assert.ok(v.agentAttempts.every(x=>x.count===null));});
+test("invalid route fails closed",()=>{for(const row of [route("fake","system",1),route("macro","bad",1),route("macro","system",0),route("summary","llm",1)]){const b=fixture();b.metadata.routing_log.push(row);assert.equal(buildOrchestration(b).routes,null);}});
+test("invalid counts not guessed",()=>{const b=fixture();b.metadata.agent_attempts.macro=-1;assert.equal(buildOrchestration(b).agentAttempts[0].count,null);});
+test("cross error remains error even when dates match",()=>{const v=buildOrchestration(fixture());assert.equal(v.crossState,"error");assert.deepEqual(v.issues,["필수 Agent 상태 검증 실패"]);});
+test("cross success requires valid matching dates and empty issues",()=>{const b=fixture();b.metadata.cross_collection.status="success";b.metadata.cross_collection.issues=[];assert.equal(buildOrchestration(b).crossState,"success");b.metadata.cross_collection.interest_price_date="2026-02-30";assert.equal(buildOrchestration(b).crossState,"unknown");});
+test("arbitrary diagnostic text not exposed",()=>{const b=fixture();b.metadata.routing_log[0].reason="secret";b.metadata.cross_collection.issues=["secret"];const v=buildOrchestration(b);assert.ok(!JSON.stringify(v).includes("secret"));});
+test("input remains unchanged",()=>{const b=fixture();const original=structuredClone(b);buildOrchestration(b);assert.deepEqual(b,original);});
